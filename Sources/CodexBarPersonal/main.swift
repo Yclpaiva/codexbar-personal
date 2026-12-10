@@ -73,10 +73,18 @@ if ["--probe", "--history", "--antigravity"].contains(where: CommandLine.argumen
                 result["failedAccounts"] = snapshot.accounts.filter { $0.error != nil }.count
             }
             if CommandLine.arguments.contains("--antigravity") {
+                if let base = proxyBaseURL(), let pool = try? await AntigravityProxyClient(base: base).fetch() {
+                    result["antigravityProxyhub"] = [
+                        "accounts": pool.accounts.count,
+                        "nextKnown": pool.next != nil,
+                        "weeklyUsedPercent": pool.accounts.map { $0.usedPercent(minutes: 10080) ?? -1 },
+                    ] as [String: Any]
+                }
                 guard let executable = AntigravityClient.locate() else { throw PersonalError.antigravityUnavailable }
                 let quota = try await AntigravityClient(executable: executable).fetch()
                 result["antigravity"] = [
                     "weeklyUsedPercent": quota.usedPercent(minutes: 10080) ?? -1,
+                    "accountKnown": quota.account != nil,
                     "groups": quota.groups.map { group in
                         [
                             "name": group.name,

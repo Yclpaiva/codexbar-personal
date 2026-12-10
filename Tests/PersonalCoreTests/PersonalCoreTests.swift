@@ -223,6 +223,63 @@ struct PersonalCoreTests {
                 .utf8)) }
     }
 
+    func `antigravity reads only the email from the agy keychain login`() throws {
+        let login = #"{"auth_method":"consumer","id_token_email":"igor@example.com","token":{"refresh_token":"r"}}"#
+        let value = "go-keyring-base64:" + Data(login.utf8).base64EncodedString()
+        try expect(AntigravityAccount.email(keychainValue: value) == "igor@example.com")
+        try expect(AntigravityAccount.email(keychainValue: Data(login.utf8).base64EncodedString()) == "igor@example.com")
+        try expect(AntigravityAccount.email(keychainValue: "go-keyring-base64:not-base64") == nil)
+        try expect(AntigravityAccount.email(keychainValue: "go-keyring-base64:" + Data("{}".utf8).base64EncodedString()) == nil)
+        let quota = AntigravityQuota(updatedAt: Date(timeIntervalSince1970: 1), groups: [], account: "igor@example.com")
+        let decoded = try JSONDecoder().decode(AntigravityQuota.self, from: JSONEncoder().encode(quota))
+        try expect(decoded.account == "igor@example.com" && decoded.updatedAt == quota.updatedAt)
+    }
+
+    func `antigravity reads every account from proxyhub and marks the routed one`() async throws {
+        let quota = Data(#"""
+        {"accounts":[
+          {"authIndex":"claude-a","provider":"claude","windows":[{"window":"seven_day","utilization":0.5,"resetsAt":null,"observedAt":"2026-12-10T13:00:00Z","periodSeconds":604800}]},
+          {"authIndex":"ext:antigravity:bob@example.com","provider":"antigravity","windows":[
+            {"window":"agy_3p_5h","utilization":0,"resetsAt":null,"observedAt":"2026-12-09T01:00:00Z","periodSeconds":18000},
+            {"window":"agy_gemini_5h","utilization":0,"resetsAt":"2026-12-09T06:00:00Z","observedAt":"2026-12-09T01:00:00Z","periodSeconds":18000},
+            {"window":"agy_gemini_weekly","utilization":0.0004,"resetsAt":"2026-12-16T01:32:55Z","observedAt":"2026-12-10T13:51:35.578Z","periodSeconds":604800}]},
+          {"authIndex":"ext:antigravity:alice@example.com","provider":"antigravity","windows":[
+            {"window":"agy_gemini_weekly","utilization":0.818,"resetsAt":"2026-12-13T02:13:53Z","observedAt":"2026-12-10T13:43:05.233Z","periodSeconds":604800},
+            {"window":"agy_gemini_5h","utilization":0.034,"resetsAt":"2026-12-10T17:46:47Z","observedAt":"2026-12-10T13:43:05.233Z","periodSeconds":18000},
+            {"window":"agy_argon_weekly","utilization":0.1,"resetsAt":null,"observedAt":"2026-12-10T13:43:05Z","periodSeconds":604800}]}
+        ]}
+        """#.utf8)
+        let route = Data(#"{"account":"bob@example.com","reason":"soonest_reset","accounts":[]}"#.utf8)
+        let pool = try AntigravityProxyParser.pool(quota: quota, route: route)
+        try expect(pool.source == .proxyhub && pool.accounts.map(\.account) == ["alice@example.com", "bob@example.com"])
+        try expect(pool.headline?.account == "bob@example.com")
+        let alice = try require(pool.accounts.first)
+        try expect(alice.groups.map(\.name) == ["Gemini Models", "Argon"])
+        try expect(alice.groups[0].windows.map(\.key) == ["gemini-weekly", "gemini-5h"])
+        try expect(alice.groups[0].windows.map(\.label) == ["7d", "5h"])
+        try expect(abs((alice.usedPercent(minutes: 10080) ?? -1) - 81.8) < 0.0001)
+        try expect(alice.groups[0].windows[0].resetsAt == ISO8601DateFormatter().date(from: "2026-12-13T02:13:53Z"))
+        try expect(pool.accounts[1].groups.map(\.name) == ["Gemini Models", "Claude and GPT models"])
+        try expect(pool.accounts[1].updatedAt > Date(timeIntervalSince1970: 1_796_910_000))
+        // Without a route the readings stay and the first account leads.
+        let unrouted = try AntigravityProxyParser.pool(quota: quota, route: Data("not json".utf8))
+        try expect(unrouted.next == nil && unrouted.headline?.account == "alice@example.com")
+
+        let transport = AntigravityTransport(quota: quota, route: route)
+        let read = try await AntigravityProxyClient(base: require(URL(string: "http://127.0.0.1:8317")), transport: transport)
+            .fetch()
+        try expect(read.accounts.count == 2 && read.next == "bob@example.com")
+        let requests = await transport.requests
+        try expect(requests.compactMap(\.url?.path) == ["/taproot/api/v1/quota/current", "/taproot/api/v1/antigravity/route"])
+        try expect(requests.allSatisfy { $0.value(forHTTPHeaderField: "Authorization") == nil })
+        let empty = AntigravityTransport(quota: Data(#"{"accounts":[]}"#.utf8), route: route)
+        do {
+            _ = try await AntigravityProxyClient(base: require(URL(string: "http://127.0.0.1:8317")), transport: empty).fetch()
+            throw CheckFailure(description: "an empty Proxyhub answer must fall back to agy")
+        } catch is PersonalError {}
+        try expectThrows { try AntigravityProxyClient(base: require(URL(string: "http://example.com:8317"))) }
+    }
+
     func `antigravity runs agy with private home blocked browser and bounded time`() async throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("personal-agy-\(UUID().uuidString)")
@@ -243,8 +300,9 @@ struct PersonalCoreTests {
         cat '\(report.path)'
         """
         let fake = try Self.executable(script, in: directory, named: "agy")
-        let quota = try await AntigravityClient(executable: fake).fetch()
+        let quota = try await AntigravityClient(executable: fake, account: { "igor@example.com" }).fetch()
         try expect(quota.groups.count == 3)
+        try expect(quota.account == "igor@example.com")
         let home = try String(contentsOf: seen, encoding: .utf8)
         try expect(home != FileManager.default.homeDirectoryForCurrentUser.path)
         try expect(!FileManager.default.fileExists(atPath: home))
@@ -534,6 +592,22 @@ private actor FixtureTransport: HTTPTransport {
     }
 }
 
+private actor AntigravityTransport: HTTPTransport {
+    var requests: [URLRequest] = []
+    let quota: Data
+    let route: Data
+
+    init(quota: Data, route: Data) {
+        self.quota = quota
+        self.route = route
+    }
+
+    func response(to request: URLRequest) async throws -> HTTPReply {
+        self.requests.append(request)
+        return HTTPReply(status: 200, data: request.url?.lastPathComponent == "route" ? self.route : self.quota)
+    }
+}
+
 private struct Fixture {
     let url: URL
 
@@ -593,6 +667,10 @@ struct PersonalCoreCheckRunner {
             print("PASS client preserves partial account errors and rejects credential destinations outside loopback")
             try checks.`antigravity converts remaining fractions and keeps model extras out of the headline`()
             print("PASS antigravity converts remaining fractions and keeps model extras out of the headline")
+            try checks.`antigravity reads only the email from the agy keychain login`()
+            print("PASS antigravity reads only the email from the agy keychain login")
+            try await checks.`antigravity reads every account from proxyhub and marks the routed one`()
+            print("PASS antigravity reads every account from proxyhub and marks the routed one")
             try await checks.`antigravity runs agy with private home blocked browser and bounded time`()
             print("PASS antigravity runs agy with private home blocked browser and bounded time")
             try checks.`settings keep new providers visible and fall back when the chosen one is hidden`()
@@ -605,7 +683,7 @@ struct PersonalCoreCheckRunner {
             print("PASS hidden proxy providers cost no account reads")
             try checks.`saved limit resets count only usable grants and credits soonest first`()
             print("PASS saved limit resets count only usable grants and credits soonest first")
-            print("17 behavior checks passed")
+            print("19 behavior checks passed")
         } catch {
             print("FAIL: \(error)")
             exit(1)

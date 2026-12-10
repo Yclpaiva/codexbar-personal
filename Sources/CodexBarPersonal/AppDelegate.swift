@@ -18,8 +18,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var snapshot: QuotaSnapshot?
     private var proxyError: String?
     private var refreshTask: Task<Void, Never>?
+    /// Antigravity comes from Proxyhub, which holds every account's readings; the local agy is the fallback.
+    private var antigravityProxy: AntigravityProxyClient?
     private var antigravity: AntigravityClient?
-    private var antigravityQuota: AntigravityQuota?
+    private var antigravityPool: AntigravityPool?
     private var antigravityTask: Task<Void, Never>?
     private var antigravityError: String?
     private var timer: Timer?
@@ -43,8 +45,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !self.demo { ResetReminders.shared.start(open: { proxyAccountsURL().map { NSWorkspace.shared.open($0) } }) }
         if self.demo {
             self.snapshot = Demo.snapshot()
-            self.antigravityQuota = Demo.antigravity()
+            self.antigravityPool = Demo.antigravityPool()
         } else {
+            self.antigravityProxy = proxyBaseURL().flatMap { try? AntigravityProxyClient(base: $0) }
             self.antigravity = AntigravityClient.locate().map { AntigravityClient(executable: $0) }
             do {
                 self.proxy = try client()
@@ -144,19 +147,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    /// Runs separately from the proxy so a slow or signed-out agy never delays Claude/Codex quotas.
+    /// Runs separately from the Claude/Codex read so a slow Proxyhub or agy never delays those quotas.
+    /// Proxyhub answers with every account; only when it cannot does the local agy report its own login.
     private func refreshAntigravity() {
-        guard self.antigravityTask == nil, let antigravity = self.antigravity else { return }
+        guard self.antigravityTask == nil, self.antigravityProxy != nil || self.antigravity != nil else { return }
+        let proxy = self.antigravityProxy, local = self.antigravity
         self.antigravityTask = Task { [weak self] in
             defer { self?.antigravityTask = nil }
             do {
-                let quota = try await antigravity.fetch()
+                let pool: AntigravityPool
+                if let proxy, let read = try? await proxy.fetch() {
+                    pool = read
+                } else if let local {
+                    let quota = try await local.fetch()
+                    pool = AntigravityPool(updatedAt: quota.updatedAt, accounts: [quota], next: quota.account, source: .agy)
+                } else {
+                    throw PersonalError.invalidResponse
+                }
                 guard !Task.isCancelled, let self else { return }
-                self.antigravityQuota = quota
+                self.antigravityPool = pool
                 self.antigravityError = nil
             } catch {
-                self?.antigravityError = (error as? PersonalError)?.localizedDescription
-                    ?? PersonalError.antigravityFailed.localizedDescription
+                self?.antigravityError = local == nil ? L10n.tr("Could not update quotas.")
+                    : (error as? PersonalError)?.localizedDescription ?? PersonalError.antigravityFailed
+                    .localizedDescription
             }
             self?.dataChanged()
         }
@@ -171,12 +185,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: Status item
 
     private func usage(_ provider: MenuProvider, _ window: BarWindow) -> Double? {
-        Usage.percent(provider, window: window, snapshot: self.snapshot, antigravity: self.antigravityQuota)
+        Usage.percent(provider, window: window, snapshot: self.snapshot, antigravity: self.antigravityPool?.headline)
     }
 
     private func isStale(_ provider: MenuProvider) -> Bool {
         let limit = max(600, TimeInterval(self.settings.refreshMinutes * 120))
-        let updated = provider.proxy == nil ? self.antigravityQuota?.updatedAt : self.snapshot?.updatedAt
+        let updated = provider.proxy == nil ? self.antigravityPool?.updatedAt : self.snapshot?.updatedAt
         let failed = provider.proxy == nil ? self.antigravityError != nil : self.proxyError != nil
         return failed || updated.map { Date().timeIntervalSince($0) > limit } ?? true
     }
@@ -279,7 +293,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return self.snapshot?.pools.first { $0.provider == proxy && $0.key == "7d" }
                 .map { Display.reset($0.resetsAt) } ?? L10n.tr("no data")
         }
-        let weekly = self.antigravityQuota?.groups.flatMap(\.windows)
+        let weekly = self.antigravityPool?.headline?.groups.flatMap(\.windows)
             .filter { ["gemini-weekly", "3p-weekly"].contains($0.key) }
             .max { $0.usedPercent < $1.usedPercent }
         return weekly.map { Display.reset($0.resetsAt) } ?? L10n.tr("no data")
@@ -359,25 +373,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         self.heading(L10n.tr("Updated at %@", snapshot.updatedAt.formatted(date: .omitted, time: .shortened)))
     }
 
+    /// One block per account, the one the next agy session uses first. Proxyhub stores a reading only when
+    /// it changes, so the time shown is when the menu last asked, not a per-account reading time.
     private func addAntigravity() {
-        if self.antigravity == nil,
+        if self.antigravity == nil, self.antigravityProxy == nil,
            !self.demo { self.heading(PersonalError.antigravityUnavailable.localizedDescription) }
         if let antigravityError { self.heading(antigravityError) }
-        guard let quota = self.antigravityQuota else {
-            if self.antigravityTask != nil { self.heading(L10n.tr("Checking agy…")) }
+        guard let pool = self.antigravityPool else {
+            if self.antigravityTask != nil { self.heading(L10n.tr("Checking Antigravity…")) }
             return
         }
+        let next = pool.headline?.account
+        let accounts = pool.accounts.sorted { ($0.account == next ? 0 : 1, $0.account ?? "") < ($1.account == next ? 0 : 1, $1.account ?? "") }
+        for (index, quota) in accounts.enumerated() {
+            if index > 0 { self.menu.addItem(.separator()) }
+            if let account = quota.account {
+                self.heading(pool.source == .proxyhub && account == pool.next
+                    ? L10n.tr("%@ · next session", account) : account)
+            }
+            self.addAntigravityGroups(quota)
+        }
+        self.heading(L10n.tr("Updated at %@", pool.updatedAt.formatted(date: .omitted, time: .shortened)))
+    }
+
+    /// A window whose reset passed since the reading shows as empty: the old percentage no longer applies.
+    private func addAntigravityGroups(_ quota: AntigravityQuota) {
         for group in quota.groups {
             for window in group.windows.sorted(by: { ($0.minutes ?? 0) > ($1.minutes ?? 0) }) {
                 let name = window.minutes == 10080 ? L10n.tr("weekly") : window.minutes == 300 ? L10n
                     .tr("5 hours") : window.label
+                let reset = window.resetsAt.map { $0 <= Date() } ?? false
                 self.meter(
                     title: "\(group.name) · \(name)",
-                    percent: window.usedPercent,
-                    detail: Display.reset(window.resetsAt))
+                    percent: reset ? 0 : window.usedPercent,
+                    detail: reset ? L10n.tr("reset since this reading") : Display.reset(window.resetsAt))
             }
         }
-        self.heading(L10n.tr("Updated at %@", quota.updatedAt.formatted(date: .omitted, time: .shortened)))
     }
 
     private func meter(title: String, percent: Double, detail: String) {
@@ -438,7 +469,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func subtitle(_ provider: MenuProvider) -> (text: String, available: Bool) {
         guard let proxy = provider.proxy else {
-            return self.antigravity == nil && !self.demo
+            if self.antigravityPool?.source == .proxyhub {
+                return (L10n.tr("Proxyhub · %ld accounts", self.antigravityPool?.accounts.count ?? 0), true)
+            }
+            return self.antigravity == nil && self.antigravityProxy == nil && !self.demo
                 ? (PersonalError.antigravityUnavailable.localizedDescription, false)
                 : (L10n.tr("agy CLI · account signed in to agy"), true)
         }

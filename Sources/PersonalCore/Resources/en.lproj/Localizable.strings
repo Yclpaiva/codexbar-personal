@@ -29,7 +29,6 @@
 "Account" = "Account";
 "Antigravity did not respond. Run agy in Terminal to sign in again." = "Antigravity did not respond. Run agy in Terminal to sign in again.";
 "By model" = "By model";
-"Checking agy…" = "Checking agy…";
 "Could not load the local data." = "Could not load the local data.";
 "Could not query this account." = "Could not query this account.";
 "Could not read the local proxy history." = "Could not read the local proxy history.";
@@ -97,3 +96,6 @@
 "update pending" = "update pending";
 "week %@" = "week %@";
 "weekly" = "weekly";
+"reset since this reading" = "reset since this reading";
+"%@ · next session" = "%@ · next session";
+"Checking Antigravity…" = "Checking Antigravity…";

@@ -1,6 +1,6 @@
 import Foundation
 
-public struct AntigravityGroup: Sendable {
+public struct AntigravityGroup: Codable, Sendable {
     public let name: String
     public let windows: [QuotaWindow]
 
@@ -10,13 +10,16 @@ public struct AntigravityGroup: Sendable {
     }
 }
 
-public struct AntigravityQuota: Sendable {
+public struct AntigravityQuota: Codable, Sendable {
     public let updatedAt: Date
     public let groups: [AntigravityGroup]
+    /// Google account signed in to agy when the report ran; nil when it could not be read.
+    public let account: String?
 
-    public init(updatedAt: Date, groups: [AntigravityGroup]) {
+    public init(updatedAt: Date, groups: [AntigravityGroup], account: String? = nil) {
         self.updatedAt = updatedAt
         self.groups = groups
+        self.account = account
     }
 
     /// Usage of the shared Gemini and Claude/GPT groups for a window (10080 or 300 minutes).
@@ -62,6 +65,158 @@ public enum AntigravityParser {
     }
 }
 
+/// Every Antigravity account Proxyhub has read, or the local agy login when Proxyhub cannot answer.
+public struct AntigravityPool: Sendable {
+    public enum Source: Sendable { case proxyhub, agy }
+
+    public let updatedAt: Date
+    public let accounts: [AntigravityQuota]
+    /// The account Proxyhub's route sends the next agy session to.
+    public let next: String?
+    public let source: Source
+
+    public init(updatedAt: Date, accounts: [AntigravityQuota], next: String? = nil, source: Source) {
+        self.updatedAt = updatedAt
+        self.accounts = accounts
+        self.next = next
+        self.source = source
+    }
+
+    /// The account that drives the headline: the one new sessions use, else the first.
+    public var headline: AntigravityQuota? {
+        self.accounts.first { $0.account != nil && $0.account == self.next } ?? self.accounts.first
+    }
+}
+
+/// Parses Proxyhub's `/taproot/api/v1/quota/current` and `/antigravity/route`. The relay names
+/// windows `agy_<bucket id>` with `-` turned into `_`, so `agy_gemini_weekly` is bucket `gemini-weekly`.
+public enum AntigravityProxyParser {
+    private struct Current: Decodable { let accounts: [Account] }
+    private struct Account: Decodable {
+        let authIndex: String
+        let provider: String
+        let windows: [Window]
+    }
+
+    private struct Window: Decodable {
+        let window: String
+        let utilization: Double
+        let resetsAt: String?
+        let observedAt: String
+        let periodSeconds: Int?
+    }
+
+    private struct Route: Decodable { let account: String? }
+
+    public static func pool(quota: Data, route: Data?, now: Date = Date()) throws -> AntigravityPool {
+        let accounts = try JSONDecoder().decode(Current.self, from: quota).accounts
+            .filter { $0.provider == "antigravity" && $0.authIndex.hasPrefix("ext:antigravity:") }
+            .compactMap(self.account)
+            .sorted { ($0.account ?? "") < ($1.account ?? "") }
+        let next = route.flatMap { try? JSONDecoder().decode(Route.self, from: $0).account }
+        return AntigravityPool(updatedAt: now, accounts: accounts, next: next, source: .proxyhub)
+    }
+
+    private static func account(_ account: Account) -> AntigravityQuota? {
+        var groups: [String: [QuotaWindow]] = [:]
+        for window in account.windows {
+            guard window.window.hasPrefix("agy_"), (0...1).contains(window.utilization),
+                  let split = window.window.dropFirst(4).lastIndex(of: "_") else { continue }
+            let family = String(window.window.dropFirst(4)[..<split])
+            let period = String(window.window[window.window.index(after: split)...])
+            let minutes = window.periodSeconds.flatMap { $0 > 0 ? $0 / 60 : nil }
+                ?? (period == "weekly" ? 10080 : period == "5h" ? 300 : nil)
+            groups[family, default: []].append(QuotaWindow(
+                key: "\(family.replacingOccurrences(of: "_", with: "-"))-\(period)",
+                label: minutes == 10080 ? "7d" : minutes == 300 ? "5h" : period,
+                usedPercent: window.utilization * 100,
+                resetsAt: window.resetsAt.flatMap(self.date),
+                minutes: minutes))
+        }
+        guard !groups.isEmpty else { return nil }
+        let order = ["gemini": 0, "3p": 1]
+        let names = ["gemini": "Gemini Models", "3p": "Claude and GPT models"]
+        let observed = account.windows.compactMap { self.date($0.observedAt) }.max() ?? .distantPast
+        return AntigravityQuota(
+            updatedAt: observed,
+            groups: groups.keys.sorted { (order[$0] ?? 2, $0) < (order[$1] ?? 2, $1) }.map { family in
+                AntigravityGroup(
+                    name: names[family] ?? family.replacingOccurrences(of: "_", with: " ").capitalized,
+                    windows: groups[family]!.sorted { ($0.minutes ?? 0) > ($1.minutes ?? 0) })
+            },
+            account: String(account.authIndex.dropFirst("ext:antigravity:".count)))
+    }
+
+    private static func date(_ text: String) -> Date? {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = formatter.date(from: text) { return date }
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter.date(from: text)
+    }
+}
+
+/// Reads every Antigravity account from Proxyhub, which records each account's quota as agy calls pass
+/// through its relay (and from the host's refresh timer for accounts no session uses). The taproot API
+/// answers loopback without a key, so no credential is sent.
+public actor AntigravityProxyClient {
+    private let base: URL
+    private let transport: any HTTPTransport
+
+    public init(base: URL, transport: any HTTPTransport = LocalHTTPTransport()) throws {
+        guard base.scheme == "http", base.host == "127.0.0.1", base.user == nil, base.password == nil,
+              base.query == nil, base.fragment == nil,
+              ["", "/"].contains(base.path) else { throw PersonalError.invalidURL }
+        self.base = base
+        self.transport = transport
+    }
+
+    /// The route only marks the next account, so its failure leaves the readings in place.
+    public func fetch() async throws -> AntigravityPool {
+        let quota = try await self.get("quota/current")
+        let route = try? await self.get("antigravity/route")
+        let pool = try AntigravityProxyParser.pool(quota: quota, route: route)
+        guard !pool.accounts.isEmpty else { throw PersonalError.invalidResponse }
+        return pool
+    }
+
+    private func get(_ path: String) async throws -> Data {
+        var request = URLRequest(url: self.base.appendingPathComponent("taproot/api/v1/\(path)"))
+        request.setValue("CodexBarPersonal/0.1", forHTTPHeaderField: "User-Agent")
+        let response = try await self.transport.response(to: request)
+        guard (200..<300).contains(response.status) else { throw PersonalError.http(response.status) }
+        return response.data
+    }
+}
+
+/// The account agy is signed in to. agy keeps its login in the Keychain item gemini/antigravity through
+/// go-keyring, which writes it with /usr/bin/security, so reading it the same way needs no prompt. Only
+/// the email leaves this function; `agy-account` (mac-configurations) switches which login is there.
+public enum AntigravityAccount {
+    public static func email(keychainValue value: String) -> String? {
+        let payload = value.hasPrefix("go-keyring-base64:") ? String(value.dropFirst(18)) : value
+        guard let data = Data(base64Encoded: payload),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let email = root["id_token_email"] as? String, !email.isEmpty else { return nil }
+        return email
+    }
+
+    @Sendable public static func signedIn() -> String? {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/security")
+        process.arguments = ["find-generic-password", "-s", "gemini", "-a", "antigravity", "-w"]
+        let output = Pipe()
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+        guard (try? process.run()) != nil else { return nil }
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else { return nil }
+        let value = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.flatMap { self.email(keychainValue: $0) }
+    }
+}
+
 /// Reads the signed-in `agy` CLI's usage report. Each run gets a private HOME whose only entry is a
 /// link to the real ~/Library, so the Keychain login keeps working while the user's MCP servers,
 /// conversations and settings under ~/.gemini are not loaded. Browser launchers fail, so an expired
@@ -69,11 +224,17 @@ public enum AntigravityParser {
 public actor AntigravityClient {
     private let executable: URL
     private let timeout: TimeInterval
+    private let account: @Sendable () -> String?
     private var inFlight: Task<AntigravityQuota, Error>?
 
-    public init(executable: URL, timeout: TimeInterval = 75) {
+    public init(
+        executable: URL,
+        timeout: TimeInterval = 75,
+        account: @escaping @Sendable () -> String? = AntigravityAccount.signedIn)
+    {
         self.executable = executable
         self.timeout = timeout
+        self.account = account
     }
 
     /// An explicit ANTIGRAVITY_CLI_PATH is authoritative; otherwise the usual install locations are tried.
@@ -155,6 +316,6 @@ public actor AntigravityClient {
         guard process.terminationReason == .exit, process.terminationStatus == 0, data.count <= 1_048_576 else {
             throw PersonalError.antigravityFailed
         }
-        return try AntigravityQuota(updatedAt: Date(), groups: AntigravityParser.groups(data))
+        return try AntigravityQuota(updatedAt: Date(), groups: AntigravityParser.groups(data), account: self.account())
     }
 }

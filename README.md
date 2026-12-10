@@ -3,8 +3,8 @@
 A small macOS menu bar app for a local CLIProxyAPI-compatible proxy pool (such
 as CLIProxyAPI, Taproot, or its fork Proxyhub). It displays Claude and Codex quotas, per-account
 plans, weighted paid capacity, reset times, and an on-demand dashboard of proxy
-tokens and estimated API costs. It also shows the Antigravity quota of the
-signed-in `agy` CLI.
+tokens and estimated API costs. It also shows the Antigravity quota of every
+Google account Proxyhub has seen.
 
 It is a personal, lightweight companion to [CodexBar](https://github.com/steipete/CodexBar):
 a separate AppKit executable with no third-party dependencies, WebViews,
@@ -114,8 +114,8 @@ address the app reads. Settings… (⌘,) turns providers on and off, reorders t
 sets which provider the menu bar follows, its icon, meters and percentages, and
 how often quotas refresh (5, 10, 15 or 30 minutes). Changes apply immediately
 and live in the app's UserDefaults. A hidden provider is not queried: hiding
-Claude or Codex skips those proxy accounts, and hiding Antigravity skips `agy`
-entirely. Turning a provider back on refreshes it at once. `--settings` opens the window at launch.
+Claude or Codex skips those proxy accounts, and hiding Antigravity skips its
+Proxyhub read and `agy` entirely. Turning a provider back on refreshes it at once. `--settings` opens the window at launch.
 
 `--demo` replaces live data with fictional accounts and quotas, makes no proxy
 or `agy` calls, and keeps its preferences in a separate
@@ -169,9 +169,20 @@ reports, including model-specific extras such as Argon, with five-hour and
 weekly windows and resets. Extras have their own allowance and do not drive the
 headline.
 
-Quotas come from `agy -p /usage --output-format json`, the CLI's own usage
-report. It sends no model prompt. It refreshes with the other quotas, but runs
-separately, so a slow or signed-out `agy` never delays Claude or Codex.
+Quotas come from Proxyhub, which reads each Antigravity account's quota as
+`agy` calls pass through its relay, and every 15 minutes for accounts no
+session uses (its `agy-refresh.timer`). The tab shows one block per Google
+account, starting with the one Proxyhub's route sends the next `agy` session
+to, which also drives the headline. The app reads
+`/taproot/api/v1/quota/current` and `/taproot/api/v1/antigravity/route` on the
+proxy's loopback address; that API takes no key, so no credential is sent.
+Proxyhub stores a reading only when it changes, so the tab shows when the menu
+last asked rather than a time per account. A window whose reset has passed
+since its reading shows as empty. The read runs separately from Claude and
+Codex, so a slow Proxyhub never delays them.
+
+When Proxyhub cannot answer, the tab falls back to the signed-in `agy` CLI's own
+report, `agy -p /usage --output-format json`, which sends no model prompt:
 
 - `ANTIGRAVITY_CLI_PATH` selects the executable. Otherwise `~/.local/bin/agy`,
   `/opt/homebrew/bin/agy` and `/usr/local/bin/agy` are tried.
@@ -185,10 +196,14 @@ separately, so a slow or signed-out `agy` never delays Claude or Codex.
 - Automatic CLI updates are disabled for the child. Runs stop after 75 seconds
   and output is capped at 1 MiB. The temporary directory is removed after each
   run; removing it deletes the link, not `~/Library`.
+- The report has no account identity, so the app reads the email of the `agy`
+  login from the Keychain item `gemini`/`antigravity` (through
+  `/usr/bin/security`, which wrote it; only the email is kept) and names that
+  account above its groups.
 
-The report has no account identity, so the menu reflects whichever Google
-account `agy` is signed in to. `--antigravity` prints the parsed groups for a
-diagnostic run.
+`--antigravity` prints, without emails, how many accounts Proxyhub returned,
+whether the route named one and each account's weekly use, then the local
+`agy` report's groups and whether its account was read.
 
 ## Pricing snapshot
 
