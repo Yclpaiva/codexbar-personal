@@ -159,14 +159,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 if let proxy, let read = try? await proxy.fetch() {
                     pool = read
                 } else if let local {
+                    // try? also swallows cancellation, so check before starting agy on the way out.
+                    try Task.checkCancellation()
                     let quota = try await local.fetch()
-                    pool = AntigravityPool(updatedAt: quota.updatedAt, accounts: [quota], next: quota.account, source: .agy)
+                    pool = AntigravityPool(accounts: [quota], next: quota.account, source: .agy)
                 } else {
                     throw PersonalError.invalidResponse
                 }
                 guard !Task.isCancelled, let self else { return }
                 self.antigravityPool = pool
                 self.antigravityError = nil
+            } catch is CancellationError {
+                return
             } catch {
                 self?.antigravityError = local == nil ? L10n.tr("Could not update quotas.")
                     : (error as? PersonalError)?.localizedDescription ?? PersonalError.antigravityFailed
@@ -188,8 +192,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Usage.percent(provider, window: window, snapshot: self.snapshot, antigravity: self.antigravityPool?.headline)
     }
 
+    /// Proxyhub's reading of an idle Antigravity account comes from the host's 15-minute timer, so it
+    /// counts as stale only after a missed run; the menu's own refresh interval does not move it.
     private func isStale(_ provider: MenuProvider) -> Bool {
-        let limit = max(600, TimeInterval(self.settings.refreshMinutes * 120))
+        let proxied = provider.proxy == nil && self.antigravityPool?.source == .proxyhub
+        let limit = max(proxied ? 1800 : 600, TimeInterval(self.settings.refreshMinutes * 120))
         let updated = provider.proxy == nil ? self.antigravityPool?.updatedAt : self.snapshot?.updatedAt
         let failed = provider.proxy == nil ? self.antigravityError != nil : self.proxyError != nil
         return failed || updated.map { Date().timeIntervalSince($0) > limit } ?? true
@@ -295,8 +302,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         let weekly = self.antigravityPool?.headline?.groups.flatMap(\.windows)
             .filter { ["gemini-weekly", "3p-weekly"].contains($0.key) }
-            .max { $0.usedPercent < $1.usedPercent }
-        return weekly.map { Display.reset($0.resetsAt) } ?? L10n.tr("no data")
+            .max { AntigravityQuota.used($0) < AntigravityQuota.used($1) }
+        return weekly.map(self.antigravityReset) ?? L10n.tr("no data")
     }
 
     private func addProxy(_ provider: Provider) {
@@ -373,8 +380,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         self.heading(L10n.tr("Updated at %@", snapshot.updatedAt.formatted(date: .omitted, time: .shortened)))
     }
 
-    /// One block per account, the one the next agy session uses first. Proxyhub stores a reading only when
-    /// it changes, so the time shown is when the menu last asked, not a per-account reading time.
+    private func antigravityReset(_ window: QuotaWindow) -> String {
+        window.resetsAt.map { $0 <= Date() } == true ? L10n.tr("reset since this reading") : Display.reset(window.resetsAt)
+    }
+
+    /// One block per account, the one the next agy session uses first, each with when it was last read.
     private func addAntigravity() {
         if self.antigravity == nil, self.antigravityProxy == nil,
            !self.demo { self.heading(PersonalError.antigravityUnavailable.localizedDescription) }
@@ -392,21 +402,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     ? L10n.tr("%@ · next session", account) : account)
             }
             self.addAntigravityGroups(quota)
+            let today = Calendar.current.isDateInToday(quota.updatedAt)
+            self.heading(L10n.tr("Read at %@", quota.updatedAt.formatted(date: today ? .omitted : .abbreviated, time: .shortened)))
         }
-        self.heading(L10n.tr("Updated at %@", pool.updatedAt.formatted(date: .omitted, time: .shortened)))
     }
 
-    /// A window whose reset passed since the reading shows as empty: the old percentage no longer applies.
     private func addAntigravityGroups(_ quota: AntigravityQuota) {
         for group in quota.groups {
             for window in group.windows.sorted(by: { ($0.minutes ?? 0) > ($1.minutes ?? 0) }) {
                 let name = window.minutes == 10080 ? L10n.tr("weekly") : window.minutes == 300 ? L10n
                     .tr("5 hours") : window.label
-                let reset = window.resetsAt.map { $0 <= Date() } ?? false
                 self.meter(
                     title: "\(group.name) · \(name)",
-                    percent: reset ? 0 : window.usedPercent,
-                    detail: reset ? L10n.tr("reset since this reading") : Display.reset(window.resetsAt))
+                    percent: AntigravityQuota.used(window),
+                    detail: self.antigravityReset(window))
             }
         }
     }

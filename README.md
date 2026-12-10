@@ -176,10 +176,12 @@ account, starting with the one Proxyhub's route sends the next `agy` session
 to, which also drives the headline. The app reads
 `/taproot/api/v1/quota/current` and `/taproot/api/v1/antigravity/route` on the
 proxy's loopback address; that API takes no key, so no credential is sent.
-Proxyhub stores a reading only when it changes, so the tab shows when the menu
-last asked rather than a time per account. A window whose reset has passed
-since its reading shows as empty. The read runs separately from Claude and
-Codex, so a slow Proxyhub never delays them.
+Each account shows when Proxyhub last read it. When the headline account's
+reading is more than 30 minutes old, the menu bar marks Antigravity as stale,
+which usually means the refresh timer stopped or that login no longer works. A
+window whose reset has passed since its reading counts as empty, in the tab and
+in the headline. The read runs separately from Claude and Codex, so a slow
+Proxyhub never delays them.
 
 When Proxyhub cannot answer, the tab falls back to the signed-in `agy` CLI's own
 report, `agy -p /usage --output-format json`, which sends no model prompt:

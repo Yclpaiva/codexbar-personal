@@ -25,11 +25,16 @@ public struct AntigravityQuota: Codable, Sendable {
     /// Usage of the shared Gemini and Claude/GPT groups for a window (10080 or 300 minutes).
     /// Model-specific extras such as Argon have their own allowance and stay in the menu instead
     /// of driving the headline.
-    public func usedPercent(minutes: Int) -> Double? {
+    public func usedPercent(minutes: Int, now: Date = Date()) -> Double? {
         let windows = self.groups.flatMap(\.windows).filter { $0.minutes == minutes }
         let suffix = minutes == 10080 ? "weekly" : "5h"
         let shared = windows.filter { ["gemini-\(suffix)", "3p-\(suffix)"].contains($0.key) }
-        return (shared.isEmpty ? windows : shared).map(\.usedPercent).max()
+        return (shared.isEmpty ? windows : shared).map { Self.used($0, now: now) }.max()
+    }
+
+    /// A window whose reset passed since the reading is empty: the old percentage no longer applies.
+    public static func used(_ window: QuotaWindow, now: Date = Date()) -> Double {
+        window.resetsAt.map { $0 <= now } == true ? 0 : window.usedPercent
     }
 }
 
@@ -69,14 +74,12 @@ public enum AntigravityParser {
 public struct AntigravityPool: Sendable {
     public enum Source: Sendable { case proxyhub, agy }
 
-    public let updatedAt: Date
     public let accounts: [AntigravityQuota]
     /// The account Proxyhub's route sends the next agy session to.
     public let next: String?
     public let source: Source
 
-    public init(updatedAt: Date, accounts: [AntigravityQuota], next: String? = nil, source: Source) {
-        self.updatedAt = updatedAt
+    public init(accounts: [AntigravityQuota], next: String? = nil, source: Source) {
         self.accounts = accounts
         self.next = next
         self.source = source
@@ -86,6 +89,9 @@ public struct AntigravityPool: Sendable {
     public var headline: AntigravityQuota? {
         self.accounts.first { $0.account != nil && $0.account == self.next } ?? self.accounts.first
     }
+
+    /// When the headline account was last read, which is what the menu bar figure comes from.
+    public var updatedAt: Date? { self.headline?.updatedAt }
 }
 
 /// Parses Proxyhub's `/taproot/api/v1/quota/current` and `/antigravity/route`. The relay names
@@ -108,13 +114,16 @@ public enum AntigravityProxyParser {
 
     private struct Route: Decodable { let account: String? }
 
-    public static func pool(quota: Data, route: Data?, now: Date = Date()) throws -> AntigravityPool {
+    /// Each account's `updatedAt` is its newest `observedAt`. Ingest writes an unchanged window again
+    /// after five minutes, so that is when the account was last read, give or take those minutes.
+    /// Emails are compared lowercased: the quota index is lowercased, the route keeps Google's casing.
+    public static func pool(quota: Data, route: Data?) throws -> AntigravityPool {
         let accounts = try JSONDecoder().decode(Current.self, from: quota).accounts
             .filter { $0.provider == "antigravity" && $0.authIndex.hasPrefix("ext:antigravity:") }
             .compactMap(self.account)
             .sorted { ($0.account ?? "") < ($1.account ?? "") }
-        let next = route.flatMap { try? JSONDecoder().decode(Route.self, from: $0).account }
-        return AntigravityPool(updatedAt: now, accounts: accounts, next: next, source: .proxyhub)
+        let next = route.flatMap { try? JSONDecoder().decode(Route.self, from: $0).account?.lowercased() }
+        return AntigravityPool(accounts: accounts, next: next, source: .proxyhub)
     }
 
     private static func account(_ account: Account) -> AntigravityQuota? {
@@ -144,7 +153,7 @@ public enum AntigravityProxyParser {
                     name: names[family] ?? family.replacingOccurrences(of: "_", with: " ").capitalized,
                     windows: groups[family]!.sorted { ($0.minutes ?? 0) > ($1.minutes ?? 0) })
             },
-            account: String(account.authIndex.dropFirst("ext:antigravity:".count)))
+            account: String(account.authIndex.dropFirst("ext:antigravity:".count)).lowercased())
     }
 
     private static func date(_ text: String) -> Date? {
@@ -193,14 +202,18 @@ public actor AntigravityProxyClient {
 /// go-keyring, which writes it with /usr/bin/security, so reading it the same way needs no prompt. Only
 /// the email leaves this function; `agy-account` (mac-configurations) switches which login is there.
 public enum AntigravityAccount {
+    /// go-keyring marks base64 with a prefix; an unmarked value may be base64 or the JSON itself.
     public static func email(keychainValue value: String) -> String? {
-        let payload = value.hasPrefix("go-keyring-base64:") ? String(value.dropFirst(18)) : value
-        guard let data = Data(base64Encoded: payload),
+        let data = value.hasPrefix("go-keyring-base64:") ? Data(base64Encoded: String(value.dropFirst(18)))
+            : Data(base64Encoded: value) ?? Data(value.utf8)
+        guard let data,
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let email = root["id_token_email"] as? String, !email.isEmpty else { return nil }
         return email
     }
 
+    /// Blocking, so callers run it off the cooperative pool. A locked Keychain can hold `security` on a
+    /// prompt; it is killed after 10 seconds and the email stays unknown.
     @Sendable public static func signedIn() -> String? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/security")
@@ -208,9 +221,13 @@ public enum AntigravityAccount {
         let output = Pipe()
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
+        process.standardInput = FileHandle.nullDevice
         guard (try? process.run()) != nil else { return nil }
+        let watchdog = DispatchWorkItem { if process.isRunning { kill(process.processIdentifier, SIGKILL) } }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 10, execute: watchdog)
         let data = output.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
+        watchdog.cancel()
         guard process.terminationStatus == 0 else { return nil }
         let value = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
         return value.flatMap { self.email(keychainValue: $0) }
@@ -316,6 +333,8 @@ public actor AntigravityClient {
         guard process.terminationReason == .exit, process.terminationStatus == 0, data.count <= 1_048_576 else {
             throw PersonalError.antigravityFailed
         }
-        return try AntigravityQuota(updatedAt: Date(), groups: AntigravityParser.groups(data), account: self.account())
+        let groups = try AntigravityParser.groups(data)
+        let account = self.account
+        return await AntigravityQuota(updatedAt: Date(), groups: groups, account: Task.detached { account() }.value)
     }
 }

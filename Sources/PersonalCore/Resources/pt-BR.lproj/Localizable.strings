@@ -98,4 +98,5 @@
 "weekly" = "semana";
 "reset since this reading" = "zerou desde a leitura";
 "%@ · next session" = "%@ · próxima sessão";
+"Read at %@" = "Lido às %@";
 "Checking Antigravity…" = "Consultando o Antigravity…";

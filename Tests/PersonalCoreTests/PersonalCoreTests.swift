@@ -213,7 +213,7 @@ struct PersonalCoreTests {
         try expect(groups.map(\.name) == ["Gemini Models", "Claude and GPT models", "Gemini 4 Argon"])
         try expect(groups[0].windows.map(\.label) == ["7d", "5h"])
         try expect(abs(groups[1].windows[0].usedPercent - 25) < 0.0001)
-        try expect(groups[0].windows[0].resetsAt == Date(timeIntervalSince1970: 1_794_776_014))
+        try expect(groups[0].windows[0].resetsAt == Date(timeIntervalSince1970: 2_110_395_214))
         let quota = AntigravityQuota(updatedAt: Date(), groups: groups)
         try expect(abs((quota.usedPercent(minutes: 10080) ?? -1) - 25) < 0.0001)
         try expect(abs((quota.usedPercent(minutes: 300) ?? -1) - 10) < 0.0001)
@@ -228,6 +228,7 @@ struct PersonalCoreTests {
         let value = "go-keyring-base64:" + Data(login.utf8).base64EncodedString()
         try expect(AntigravityAccount.email(keychainValue: value) == "igor@example.com")
         try expect(AntigravityAccount.email(keychainValue: Data(login.utf8).base64EncodedString()) == "igor@example.com")
+        try expect(AntigravityAccount.email(keychainValue: login) == "igor@example.com")
         try expect(AntigravityAccount.email(keychainValue: "go-keyring-base64:not-base64") == nil)
         try expect(AntigravityAccount.email(keychainValue: "go-keyring-base64:" + Data("{}".utf8).base64EncodedString()) == nil)
         let quota = AntigravityQuota(updatedAt: Date(timeIntervalSince1970: 1), groups: [], account: "igor@example.com")
@@ -241,7 +242,7 @@ struct PersonalCoreTests {
           {"authIndex":"claude-a","provider":"claude","windows":[{"window":"seven_day","utilization":0.5,"resetsAt":null,"observedAt":"2026-12-10T13:00:00Z","periodSeconds":604800}]},
           {"authIndex":"ext:antigravity:bob@example.com","provider":"antigravity","windows":[
             {"window":"agy_3p_5h","utilization":0,"resetsAt":null,"observedAt":"2026-12-09T01:00:00Z","periodSeconds":18000},
-            {"window":"agy_gemini_5h","utilization":0,"resetsAt":"2026-12-09T06:00:00Z","observedAt":"2026-12-09T01:00:00Z","periodSeconds":18000},
+            {"window":"agy_gemini_5h","utilization":0.5,"resetsAt":"2026-12-09T06:00:00Z","observedAt":"2026-12-09T01:00:00Z","periodSeconds":18000},
             {"window":"agy_gemini_weekly","utilization":0.0004,"resetsAt":"2026-12-16T01:32:55Z","observedAt":"2026-12-10T13:51:35.578Z","periodSeconds":604800}]},
           {"authIndex":"ext:antigravity:alice@example.com","provider":"antigravity","windows":[
             {"window":"agy_gemini_weekly","utilization":0.818,"resetsAt":"2026-12-13T02:13:53Z","observedAt":"2026-12-10T13:43:05.233Z","periodSeconds":604800},
@@ -249,7 +250,8 @@ struct PersonalCoreTests {
             {"window":"agy_argon_weekly","utilization":0.1,"resetsAt":null,"observedAt":"2026-12-10T13:43:05Z","periodSeconds":604800}]}
         ]}
         """#.utf8)
-        let route = Data(#"{"account":"bob@example.com","reason":"soonest_reset","accounts":[]}"#.utf8)
+        // The route keeps Google's casing; the quota index is lowercased.
+        let route = Data(#"{"account":"Bob@Example.com","reason":"soonest_reset","accounts":[]}"#.utf8)
         let pool = try AntigravityProxyParser.pool(quota: quota, route: route)
         try expect(pool.source == .proxyhub && pool.accounts.map(\.account) == ["alice@example.com", "bob@example.com"])
         try expect(pool.headline?.account == "bob@example.com")
@@ -261,6 +263,11 @@ struct PersonalCoreTests {
         try expect(alice.groups[0].windows[0].resetsAt == ISO8601DateFormatter().date(from: "2026-12-13T02:13:53Z"))
         try expect(pool.accounts[1].groups.map(\.name) == ["Gemini Models", "Claude and GPT models"])
         try expect(pool.accounts[1].updatedAt > Date(timeIntervalSince1970: 1_796_910_000))
+        try expect(pool.updatedAt == pool.accounts[1].updatedAt)
+        // Bob's Gemini 5h window reset after it was read at 50%, so the headline no longer counts it.
+        let later = try require(ISO8601DateFormatter().date(from: "2026-12-10T14:00:00Z"))
+        try expect(pool.headline?.usedPercent(minutes: 300, now: later) == 0)
+        try expect(pool.headline?.usedPercent(minutes: 300, now: .distantPast) == 50)
         // Without a route the readings stay and the first account leads.
         let unrouted = try AntigravityProxyParser.pool(quota: quota, route: Data("not json".utf8))
         try expect(unrouted.next == nil && unrouted.headline?.account == "alice@example.com")
@@ -485,8 +492,8 @@ struct PersonalCoreTests {
         Data(#"""
         {"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
           {"name":"Gemini Models","buckets":[
-            {"id":"gemini-weekly","window":"weekly","remaining_fraction":1,"reset_time":"2026-11-15T20:53:34Z"},
-            {"id":"gemini-5h","window":"5h","remaining_fraction":0.9,"reset_time":"2026-11-09T01:53:34Z"}]},
+            {"id":"gemini-weekly","window":"weekly","remaining_fraction":1,"reset_time":"2036-11-15T20:53:34Z"},
+            {"id":"gemini-5h","window":"5h","remaining_fraction":0.9,"reset_time":"2036-11-09T01:53:34Z"}]},
           {"name":"Claude and GPT models","buckets":[
             {"id":"3p-weekly","window":"weekly","remaining_fraction":0.75},
             {"id":"3p-5h","window":"5h","remaining_fraction":1}]},

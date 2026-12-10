@@ -44,7 +44,7 @@ public enum Demo {
     }
 
     public static func antigravityPool(now: Date = Date()) -> AntigravityPool {
-        AntigravityPool(updatedAt: now, accounts: [self.antigravity(now: now)], source: .proxyhub)
+        AntigravityPool(accounts: [self.antigravity(now: now)], source: .proxyhub)
     }
 
     public static func antigravity(now: Date = Date()) -> AntigravityQuota {
