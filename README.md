@@ -177,7 +177,7 @@ to, which also drives the headline. The app reads
 `/taproot/api/v1/quota/current` and `/taproot/api/v1/antigravity/route` on the
 proxy's loopback address; that API takes no key, so no credential is sent.
 Each account shows when Proxyhub last read it. When the headline account's
-reading is more than 30 minutes old, the menu bar marks Antigravity as stale,
+reading is more than 30 minutes plus one menu refresh old, the menu bar marks Antigravity as stale,
 which usually means the refresh timer stopped or that login no longer works. A
 window whose reset has passed since its reading counts as empty, in the tab and
 in the headline. The read runs separately from Claude and Codex, so a slow

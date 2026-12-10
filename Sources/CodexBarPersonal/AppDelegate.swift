@@ -192,11 +192,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Usage.percent(provider, window: window, snapshot: self.snapshot, antigravity: self.antigravityPool?.headline)
     }
 
-    /// Proxyhub's reading of an idle Antigravity account comes from the host's 15-minute timer, so it
-    /// counts as stale only after a missed run; the menu's own refresh interval does not move it.
+    /// Proxyhub's reading of an idle Antigravity account comes from the host's 15-minute timer and is
+    /// then up to one menu refresh old, so it counts as stale only after a missed run.
     private func isStale(_ provider: MenuProvider) -> Bool {
         let proxied = provider.proxy == nil && self.antigravityPool?.source == .proxyhub
-        let limit = max(proxied ? 1800 : 600, TimeInterval(self.settings.refreshMinutes * 120))
+        let limit = proxied ? TimeInterval(1800 + self.settings.refreshMinutes * 60)
+            : max(600, TimeInterval(self.settings.refreshMinutes * 120))
         let updated = provider.proxy == nil ? self.antigravityPool?.updatedAt : self.snapshot?.updatedAt
         let failed = provider.proxy == nil ? self.antigravityError != nil : self.proxyError != nil
         return failed || updated.map { Date().timeIntervalSince($0) > limit } ?? true

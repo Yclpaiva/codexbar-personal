@@ -335,6 +335,9 @@ public actor AntigravityClient {
         }
         let groups = try AntigravityParser.groups(data)
         let account = self.account
-        return await AntigravityQuota(updatedAt: Date(), groups: groups, account: Task.detached { account() }.value)
+        let email = await withCheckedContinuation { done in
+            DispatchQueue.global(qos: .utility).async { done.resume(returning: account()) }
+        }
+        return AntigravityQuota(updatedAt: Date(), groups: groups, account: email)
     }
 }
