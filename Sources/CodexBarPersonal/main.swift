@@ -4,17 +4,31 @@ import PersonalCore
 
 // Launch Services starts the signed native executable. The existing kit launcher supplies its
 // environment on a single re-exec, without a credential file, Keychain prompt or secret in argv.
-if ProcessInfo.processInfo.environment["CLIPROXY_MANAGEMENT_KEY"] == nil,
+// An app opened from an agent shell inherits that session's variables, and the agent host ends
+// processes carrying them when the session closes, so the menu app re-execs without them. With the
+// key already present it re-execs itself directly, so with-env cannot replace a caller's key.
+let agentSessionPrefixes = [
+    "CLAUDE", "T3CODE_", "T3_ACP_", "CODEX_", "AI_AGENT", "ANTIGRAVITY_", "AGY_", "ELECTRON_RUN_AS_NODE",
+]
+let launchEnvironment = ProcessInfo.processInfo.environment
+let isAgentSessionKey = { (key: String) in
+    key != "ANTIGRAVITY_CLI_PATH" && agentSessionPrefixes.contains { key.hasPrefix($0) }
+}
+let needsCredentials = launchEnvironment["CLIPROXY_MANAGEMENT_KEY"] == nil
+let hasAgentSession = launchEnvironment.keys.contains(where: isAgentSessionKey)
+if needsCredentials || (hasAgentSession && !CommandLine.arguments.contains("--probe")),
    !CommandLine.arguments.contains("--history"),
    !CommandLine.arguments.contains("--antigravity"),
    !CommandLine.arguments.contains("--demo"),
    !CommandLine.arguments.contains("--credential-relaunch")
 {
     let launcher = Process()
-    launcher.executableURL = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent("Projects/agent-kit/scripts/with-env")
-    launcher.arguments = [CommandLine.arguments[0]] + Array(CommandLine.arguments.dropFirst())
+    launcher.executableURL = needsCredentials
+        ? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Projects/agent-kit/scripts/with-env")
+        : Bundle.main.executableURL
+    launcher.arguments = (needsCredentials ? [CommandLine.arguments[0]] : []) + Array(CommandLine.arguments.dropFirst())
         + ["--credential-relaunch"]
+    launcher.environment = launchEnvironment.filter { !isAgentSessionKey($0.key) }
     do {
         try launcher.run()
         exit(0)
