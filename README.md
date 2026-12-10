@@ -55,8 +55,23 @@ application bundle, preferences, diagnostics, or command line.
 
 The management API must be on HTTP loopback, by default `127.0.0.1:8317`.
 `CODEXBAR_PERSONAL_PROXY_URL` can select another loopback port. Redirects are
-rejected. The app reads quotas through the proxy's upstream GET bridge; it does
-not generate model responses or refresh credentials.
+rejected. The app lists accounts through the management API and does not
+generate model responses or refresh credentials.
+
+On Taproot or Proxyhub, Claude and Codex windows and plans come from the proxy's
+own readings, `/taproot/api/v1/quota/current` and `/taproot/api/v1/accounts`,
+the same per-account readings the dashboard uses; the app weights its pools
+itself. Refreshing the menu then reads no usage windows upstream, so it no
+longer competes with the proxy for the providers' rate-limited usage endpoints;
+only the saved-reset inventory is read there, at most every 10 minutes per
+account. That API answers loopback without a key, so no credential is sent. An
+account the proxy has not read in 30 minutes, or every account on a proxy
+without that API (plain CLIProxyAPI), is read directly through the proxy's
+upstream GET bridge instead. If that read is rate limited or the provider is
+down, the proxy's older reading is kept and the account stays in the pools; its
+submenu shows when it was read, and the menu bar marks the provider stale. A
+refused credential still shows its error and leaves the pools. An account the
+proxy has no reading for still gets its plan from the proxy.
 
 ## Languages
 
@@ -130,11 +145,22 @@ open -n '.build/app/CodexBar Personal.app' --args --demo
 - Quotas update on launch, at the configured interval, on wake, or manually. Concurrent
   refreshes share one task, manual attempts are spaced by at least 15 seconds,
   and at most two upstream account reads are in flight.
-- Claude's resets come in the usage response (`cedar_ember=1`), at no extra
-  request. Codex needs one more read per account, `wham/rate-limit-reset-credits`,
-  only after its usage read succeeds. A failed reset read shows nothing for that
-  account and keeps its pending reminders, instead of showing zero resets.
-- Claude profile tiers are cached for one hour, bounded by the active pool.
+- Saved resets are read upstream: Claude's from the usage response
+  (`cedar_ember=1`), Codex's from `wham/rate-limit-reset-credits`. With windows
+  from Proxyhub, each account's inventory is read at most every 10 minutes, and
+  a failed read keeps the last one. On a direct usage read, Claude's resets come
+  in that response and Codex's read follows only after it succeeds; a failed
+  reset read there keeps the last inventory too. Resets that expired since they
+  were read drop out of the count, and a Claude account that is not eligible,
+  as right after using a reset, shows none. An account
+  whose resets were never read shows none and keeps its pending reminders,
+  instead of showing zero resets.
+- Each account's submenu shows when its windows were read. A window whose
+  reset passed since Proxyhub read it counts as empty. A window the proxy no
+  longer reports (its reset passed and it went a whole period unread while
+  others were read) is dropped, as on the dashboard.
+- Plans come from Proxyhub when it knows them. Otherwise Claude profile tiers
+  are read and cached for one hour, bounded by the active pool.
   Claude Max 20x counts as 10x capacity, following the author's existing policy.
   Codex plans count as multiples of Plus, per OpenAI's 2026-11-08 figures:
   Plus 1x, Pro 100 (`prolite`) 10x, Pro 200 (`pro`) 20x, Pro 500 (`promax`) 50x.

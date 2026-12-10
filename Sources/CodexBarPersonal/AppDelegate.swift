@@ -193,14 +193,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     /// Proxyhub's reading of an idle Antigravity account comes from the host's 15-minute timer and is
-    /// then up to one menu refresh old, so it counts as stale only after a missed run.
+    /// then up to one menu refresh old, so it counts as stale only after a missed run. A Claude or Codex
+    /// account kept on an older Proxyhub reading, because its own read was rate limited, marks its provider
+    /// stale too.
     private func isStale(_ provider: MenuProvider) -> Bool {
         let proxied = provider.proxy == nil && self.antigravityPool?.source == .proxyhub
         let limit = proxied ? TimeInterval(1800 + self.settings.refreshMinutes * 60)
             : max(600, TimeInterval(self.settings.refreshMinutes * 120))
         let updated = provider.proxy == nil ? self.antigravityPool?.updatedAt : self.snapshot?.updatedAt
         let failed = provider.proxy == nil ? self.antigravityError != nil : self.proxyError != nil
-        return failed || updated.map { Date().timeIntervalSince($0) > limit } ?? true
+        // Kept means the reading was already past `staleAfter` when the snapshot used it.
+        let oldReading = provider.proxy.flatMap { proxy in
+            self.snapshot.map { snapshot in
+                snapshot.accounts.contains {
+                    $0.provider == proxy && $0.error == nil
+                        && $0.readAt.map { snapshot.updatedAt.timeIntervalSince($0) > QuotaParser.staleAfter } == true
+                }
+            }
+        } ?? false
+        return failed || oldReading || updated.map { Date().timeIntervalSince($0) > limit } ?? true
     }
 
     private func updateStatusItem() {
@@ -357,6 +368,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     keyEquivalent: "")
             }
             if account.blocked { submenu.addItem(withTitle: L10n.tr("Limit reached"), action: nil, keyEquivalent: "") }
+            if let readAt = account.readAt {
+                let today = Calendar.current.isDateInToday(readAt)
+                submenu.addItem(
+                    withTitle: L10n.tr("Read at %@", readAt.formatted(date: today ? .omitted : .abbreviated, time: .shortened)),
+                    action: nil,
+                    keyEquivalent: "")
+            }
             if account.tier?.capacity == nil {
                 submenu.addItem(withTitle: L10n.tr("Outside the weighted pool"), action: nil, keyEquivalent: "")
             }

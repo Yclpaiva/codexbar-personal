@@ -186,8 +186,12 @@ struct PersonalCoreTests {
         try expect(snapshots.allSatisfy { $0.accounts.count == 1 && $0.accounts[0].tier == .ten })
         try expect(snapshots[0].accounts[0].resetCredits?.count == 1)
         let requests = await transport.requests
-        try expect(requests.count == 3)
-        try expect(requests.allSatisfy { $0.value(forHTTPHeaderField: "Authorization") == "Bearer fixture-key" })
+        // Credentials, Proxyhub's quota and plans (absent here, as on plain CLIProxyAPI), then the account's
+        // own reads.
+        try expect(requests.count == 5)
+        let management = requests.filter { $0.url?.path.hasPrefix("/v8/management/") == true }
+        try expect(management.count == 3)
+        try expect(management.allSatisfy { $0.value(forHTTPHeaderField: "Authorization") == "Bearer fixture-key" })
         let body = try require(requests.last?.httpBody)
         let payload = try require(JSONSerialization.jsonObject(with: body) as? [String: Any])
         try expect(payload["method"] as? String == "GET")
@@ -206,6 +210,109 @@ struct PersonalCoreTests {
         try expectThrows { try ProxyClient(
             base: require(URL(string: "http://127.0.0.1?secret=1")),
             key: "fixture") }
+    }
+
+    func `proxyhub readings keep an account whose own usage read is rate limited`() async throws {
+        let read = ISO8601DateFormatter().string(from: Date().addingTimeInterval(-60))
+        let quota = Data(#"""
+        {"accounts":[{"authIndex":"synthetic","provider":"codex","windows":[
+          {"window":"codex_primary","utilization":0.2,"resetsAt":"2099-01-01T00:00:00Z","status":"allowed","observedAt":"\#(read)","periodSeconds":604800}]}]}
+        """#.utf8)
+        let plans = Data(#"{"accounts":[{"authIndex":"synthetic","provider":"codex","plan":"pro"}]}"#.utf8)
+        let transport = FixtureTransport(status: 429, quota: quota, plans: plans)
+        let client = try ProxyClient(key: "fixture-key", transport: transport)
+        let snapshot = try await client.fetch()
+        let account = try require(snapshot.accounts.first)
+        try expect(account.error == nil && account.tier == .twenty && account.resetCredits == nil)
+        let pool = try require(snapshot.pools.first { $0.key == "7d" })
+        try expect(pool.included == 1 && pool.excluded == 0 && abs(pool.usedPercent - 20) < 0.0001)
+        _ = try await client.fetch()
+        let requests = await transport.requests
+        let bridged = bridgedURLs(requests)
+        // The windows come from Proxyhub; only the reset inventory is read upstream, once per interval.
+        try expect(bridged == ["https://chatgpt.com/backend-api/wham/rate-limit-reset-credits"])
+        try expect(requests.filter { $0.url?.path.hasPrefix("/taproot/") == true }
+            .allSatisfy { $0.value(forHTTPHeaderField: "Authorization") == nil })
+
+        // A credential the reset read finds refused leaves the pools even while its reading is fresh.
+        let revoked = try await ProxyClient(
+            key: "fixture-key",
+            transport: FixtureTransport(status: 401, quota: quota, plans: plans)).fetch()
+        try expect(revoked.accounts.first?.error?.contains("401") == true && revoked.pools.isEmpty)
+
+        // A reading Proxyhub stopped refreshing is read again directly; when that read fails too, the older
+        // reading keeps the account in the pool instead of the error.
+        let old = Date().addingTimeInterval(-7200)
+        let stale = Data(String(decoding: quota, as: UTF8.self)
+            .replacingOccurrences(of: read, with: ISO8601DateFormatter().string(from: old)).utf8)
+        let staleTransport = FixtureTransport(status: 429, quota: stale, plans: plans)
+        let kept = try await ProxyClient(key: "fixture-key", transport: staleTransport).fetch()
+        try expect(kept.accounts.first?.error == nil && kept.pools.first { $0.key == "7d" }?.included == 1)
+        try expect(kept.accounts.first?.readAt.map { abs($0.timeIntervalSince(old)) < 1 } == true)
+        let staleRequests = await staleTransport.requests
+        // The failed usage read also stands in for the reset read, so the provider is not asked twice.
+        try expect(bridgedURLs(staleRequests) == ["https://chatgpt.com/backend-api/wham/usage"])
+        // A refused credential is not a passing failure: the old reading does not hide the error.
+        let refused = try await ProxyClient(
+            key: "fixture-key",
+            transport: FixtureTransport(status: 401, quota: stale, plans: plans)).fetch()
+        try expect(refused.accounts.first?.error?.contains("401") == true && refused.pools.isEmpty)
+        // An account Proxyhub has never read keeps the direct read's error, as before, but still gets its plan.
+        let unread = Data(#"{"accounts":[]}"#.utf8)
+        let direct = try await ProxyClient(
+            key: "fixture-key",
+            transport: FixtureTransport(status: 429, quota: unread, plans: plans)).fetch()
+        try expect(direct.accounts.first?.error?.contains("429") == true && direct.pools.isEmpty)
+        try expect(direct.accounts.first?.tier == .twenty)
+    }
+
+    func `proxyhub windows match the usage reads and drop placeholders and dropped windows`() throws {
+        let now = try require(ISO8601DateFormatter().date(from: "2026-12-10T19:00:00Z"))
+        let quota = Data(#"""
+        {"accounts":[
+          {"authIndex":"claude-a","provider":"claude","windows":[
+            {"window":"overage","utilization":0,"resetsAt":"2026-12-01T00:00:00Z","status":"allowed","observedAt":"2026-11-20T22:14:21.309Z","periodSeconds":0},
+            {"window":"seven_day_opus","utilization":0.3,"resetsAt":"2026-12-14T01:00:00Z","status":"allowed","observedAt":"2026-12-10T18:56:50.308Z","periodSeconds":604800},
+            {"window":"seven_day_fable","utilization":1,"resetsAt":"2026-12-14T01:00:00.131Z","status":"rejected","observedAt":"2026-12-10T18:00:00Z","periodSeconds":604800},
+            {"window":"seven_day_sonnet","utilization":0.7,"resetsAt":"2026-12-05T00:00:00Z","status":"allowed","observedAt":"2026-12-01T00:00:00Z","periodSeconds":604800},
+            {"window":"seven_day_oauth_apps","utilization":1,"resetsAt":"2026-12-14T01:00:00Z","status":"allowed","observedAt":"2026-12-10T18:56:50Z","periodSeconds":604800},
+            {"window":"seven_day","utilization":0.81,"resetsAt":"2026-12-14T01:00:00.131Z","status":"allowed","observedAt":"2026-12-10T18:56:50.308Z","periodSeconds":604800},
+            {"window":"five_hour","utilization":0.9,"resetsAt":"2026-12-10T18:00:00Z","status":"allowed","observedAt":"2026-12-10T17:50:00Z","periodSeconds":18000},
+            {"window":"five_hour","utilization":0.4,"resetsAt":"2026-12-10T22:00:00Z","status":"allowed","observedAt":"2026-12-10T18:58:00Z","periodSeconds":18000}]},
+          {"authIndex":"claude-b","provider":"claude","windows":[
+            {"window":"seven_day_fable_5","utilization":0.4,"resetsAt":"2026-12-14T01:00:00Z","status":"allowed","observedAt":"2026-12-10T18:56:50Z","periodSeconds":604800}]},
+          {"authIndex":"codex-a","provider":"codex","windows":[
+            {"window":"codex_secondary","utilization":0,"resetsAt":"2026-12-10T13:50:57Z","status":"allowed","observedAt":"2026-12-10T13:50:57Z","periodSeconds":0},
+            {"window":"codex_primary","utilization":0.02,"resetsAt":"2026-12-17T09:33:19Z","status":"allowed","observedAt":"2026-12-10T18:56:50Z","periodSeconds":604800},
+            {"window":"codex_bengalfox_primary","utilization":0.5,"resetsAt":null,"status":"allowed","observedAt":"2026-12-10T18:56:50Z","periodSeconds":18000}]},
+          {"authIndex":"codex-b","provider":"codex","windows":[
+            {"window":"codex_secondary","utilization":0.83,"resetsAt":"2026-11-19T02:04:03Z","status":"allowed","observedAt":"2026-11-14T09:47:01Z","periodSeconds":0}]},
+          {"authIndex":"ext:antigravity:a@example.com","provider":"antigravity","windows":[
+            {"window":"agy_gemini_weekly","utilization":0.5,"resetsAt":null,"observedAt":"2026-12-10T18:56:50Z","periodSeconds":604800}]}
+        ]}
+        """#.utf8)
+        let plans = QuotaParser.proxyhubPlans(Data(
+            #"{"accounts":[{"authIndex":"claude-a","plan":"max20"},{"authIndex":"codex-a","plan":"promax"}]}"#.utf8))
+        let readings = try QuotaParser.proxyhub(quota: quota, now: now)
+        try expect(Set(readings.keys) == ["claude-a", "claude-b", "codex-a"])
+        let claude = try require(readings["claude-a"])
+        // Fable, read by Proxyhub's poll only, lags the header-fed windows and stays while its reset is ahead;
+        // Sonnet's reset passed and it went a week unread, so the account no longer reports it.
+        try expect(claude.windows.map(\.key) == ["5h", "7d", "fable", "opus"])
+        try expect(claude.windows.map(\.label) == ["5h", "7d", "Fable", "Opus"])
+        try expect(abs(claude.windows[0].usedPercent - 40) < 0.0001 && claude.windows[0].minutes == 300)
+        try expect(abs(claude.windows[1].usedPercent - 81) < 0.0001)
+        try expect(claude.blocked && claude.readAt == ISO8601DateFormatter().date(from: "2026-12-10T18:58:00Z"))
+        try expect(Tier.claude(plans["claude-a"]) == .ten && Tier.claude("max5") == .five && Tier.claude("team") == nil)
+        try expect(readings["claude-b"]?.windows.map { "\($0.key) \($0.label)" } == ["fable Fable"])
+        let codex = try require(readings["codex-a"])
+        try expect(codex.windows.map(\.key) == ["7d"] && !codex.blocked && Tier.codex(plans["codex-a"]) == .fifty)
+        // A reset that passed since the reading counts as empty and no longer blocks.
+        let later = try require(ISO8601DateFormatter().date(from: "2026-12-14T02:00:00Z"))
+        let reset = try require(QuotaParser.proxyhub(quota: quota, now: later)["claude-a"])
+        try expect(!reset.blocked && QuotaParser.proxyhubPlans(Data("not json".utf8)).isEmpty)
+        try expect(reset.windows.first { $0.key == "fable" }.map { $0.usedPercent == 0 && $0.resetsAt == nil } == true)
+        try expectThrows { try QuotaParser.proxyhub(quota: Data("not json".utf8)) }
     }
 
     func `antigravity converts remaining fractions and keeps model extras out of the headline`() throws {
@@ -466,7 +573,7 @@ struct PersonalCoreTests {
         try expect(resets[0] == ISO8601DateFormatter().date(from: "2026-11-17T07:59:00Z"))
         try expect(resets[1] == ISO8601DateFormatter().date(from: "2027-03-09T07:59:00Z"))
         try expect(resets[2] == nil && resets[3] == nil)
-        try expect(QuotaParser.claudeResetCredits(Data(#"{"cedar_ember":{"eligible":false,"grants":[]}}"#.utf8)) == nil)
+        try expect(QuotaParser.claudeResetCredits(Data(#"{"cedar_ember":{"eligible":false,"grants":[]}}"#.utf8)) == [])
         try expect(QuotaParser.claudeResetCredits(Data(#"{"five_hour":{}}"#.utf8)) == nil)
 
         let codex = Data(
@@ -569,12 +676,23 @@ struct PersonalCoreTests {
 private actor FixtureTransport: HTTPTransport {
     var requests: [URLRequest] = []
     let status: Int
+    /// Proxyhub's `/quota/current` and `/accounts` answers; nil answers 404, as a proxy without the taproot API.
+    let quota: Data?
+    let plans: Data?
 
-    init(status: Int = 200) { self.status = status }
+    init(status: Int = 200, quota: Data? = nil, plans: Data? = nil) {
+        self.status = status
+        self.quota = quota
+        self.plans = plans
+    }
 
     func response(to request: URLRequest) async throws -> HTTPReply {
         self.requests.append(request)
         try await Task.sleep(for: .milliseconds(10))
+        if request.url?.path.hasPrefix("/taproot/api/v1/") == true {
+            let answer = request.url?.lastPathComponent == "accounts" ? self.plans : self.quota
+            return HTTPReply(status: answer == nil ? 404 : 200, data: answer ?? Data())
+        }
         if request.url?.lastPathComponent == "credentials" {
             return HTTPReply(
                 status: 200,
@@ -672,6 +790,10 @@ struct PersonalCoreCheckRunner {
             try await checks
                 .`client preserves partial account errors and rejects credential destinations outside loopback`()
             print("PASS client preserves partial account errors and rejects credential destinations outside loopback")
+            try await checks.`proxyhub readings keep an account whose own usage read is rate limited`()
+            print("PASS proxyhub readings keep an account whose own usage read is rate limited")
+            try checks.`proxyhub windows match the usage reads and drop placeholders and dropped windows`()
+            print("PASS proxyhub windows match the usage reads and drop placeholders and dropped windows")
             try checks.`antigravity converts remaining fractions and keeps model extras out of the headline`()
             print("PASS antigravity converts remaining fractions and keeps model extras out of the headline")
             try checks.`antigravity reads only the email from the agy keychain login`()
@@ -690,11 +812,18 @@ struct PersonalCoreCheckRunner {
             print("PASS hidden proxy providers cost no account reads")
             try checks.`saved limit resets count only usable grants and credits soonest first`()
             print("PASS saved limit resets count only usable grants and credits soonest first")
-            print("19 behavior checks passed")
+            print("21 behavior checks passed")
         } catch {
             print("FAIL: \(error)")
             exit(1)
         }
+    }
+}
+
+/// Upstream URLs the client asked the proxy's bridge to read, in order.
+private func bridgedURLs(_ requests: [URLRequest]) -> [String] {
+    requests.compactMap { request in
+        request.httpBody.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }?["url"] as? String
     }
 }
 

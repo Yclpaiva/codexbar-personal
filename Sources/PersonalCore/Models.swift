@@ -33,6 +33,18 @@ public enum Tier: String, Codable, Sendable {
         default: nil
         }
     }
+
+    /// Proxyhub's Claude plan names (`/taproot/api/v1/accounts`), mapped as `QuotaParser.claudeTier` maps the
+    /// profile: Max 20x counts as 10x. `max` (a Max tier the profile does not name) and `team` stay unknown.
+    public static func claude(_ plan: String?) -> Self? {
+        switch plan?.lowercased() {
+        case "free": .free
+        case "pro": .one
+        case "max5": .five
+        case "max20": .ten
+        default: nil
+        }
+    }
 }
 
 public struct QuotaWindow: Codable, Sendable, Equatable {
@@ -62,6 +74,8 @@ public struct AccountQuota: Codable, Sendable {
     /// Expiry of each saved limit reset still available, soonest first; nil entries never expire.
     /// Nil when the inventory could not be read, so a failed read is not shown as "no resets".
     public let resetCredits: [Date?]?
+    /// When the windows were read: Proxyhub's newest reading of the account, or the app's own read.
+    public let readAt: Date?
 
     public init(
         id: String,
@@ -71,7 +85,8 @@ public struct AccountQuota: Codable, Sendable {
         windows: [QuotaWindow],
         blocked: Bool,
         error: String?,
-        resetCredits: [Date?]? = nil)
+        resetCredits: [Date?]? = nil,
+        readAt: Date? = nil)
     {
         self.id = id
         self.provider = provider
@@ -81,7 +96,16 @@ public struct AccountQuota: Codable, Sendable {
         self.blocked = blocked
         self.error = error
         self.resetCredits = resetCredits
+        self.readAt = readAt
     }
+}
+
+/// One Claude or Codex account as Proxyhub last read it; see `QuotaParser.proxyhub`.
+public struct ProxyhubReading: Sendable {
+    public let windows: [QuotaWindow]
+    public let blocked: Bool
+    /// Proxyhub's newest reading of the account.
+    public let readAt: Date
 }
 
 public struct PoolQuota: Codable, Sendable {
