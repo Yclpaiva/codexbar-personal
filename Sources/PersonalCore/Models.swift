@@ -45,6 +45,77 @@ public enum Tier: String, Codable, Sendable {
         default: nil
         }
     }
+
+    /// Proxyhub's Antigravity plans (loadCodeAssist's paid tier, `g1-pro-tier` read as `pro`) as multiples of
+    /// Google AI Pro, from Google's 2026-05-19 plan change: Ultra gives 5x or 20x Pro's Antigravity quota. The
+    /// tier id seen so far is plain `ultra` for an Ultra account, so it counts as 20x, the Ultra plan in use; a
+    /// 5x Ultra would be overweighted. Google publishes the multiple for Gemini models; the Claude/GPT group is
+    /// weighted the same way. Plus and other plans stay unknown.
+    public static func antigravity(_ plan: String?) -> Self? {
+        switch plan?.lowercased() {
+        case "free": .free
+        case "pro": .one
+        case "ultra": .twenty
+        default: nil
+        }
+    }
+}
+
+extension MenuProvider {
+    /// The plan multiples of every provider. Each pool, in the menu and in the menu bar, adds accounts by these
+    /// multiples through `WeightedPool`, never as one account each. The switch has no default, so a new provider
+    /// does not compile until it maps its plans here and its pool goes through `WeightedPool`.
+    public func tier(plan: String?) -> Tier? {
+        switch self {
+        case .claude: .claude(plan)
+        case .codex: .codex(plan)
+        case .antigravity: .antigravity(plan)
+        }
+    }
+}
+
+/// The pool rule shared by every provider: each account counts as its plan's multiple of the provider's base
+/// paid plan (`Tier.capacity`), so 95% used on a 20x account weighs twenty times 95% on a 1x account. An account
+/// without a known multiple (Free, an unknown plan, a failed read) or without the window stays outside the pool.
+public struct WeightedPool: Codable, Sendable, Equatable {
+    public struct Member: Sendable {
+        public let tier: Tier?
+        /// Nil when the account has no usable reading of the window.
+        public let usedPercent: Double?
+        public let resetsAt: Date?
+
+        public init(tier: Tier?, usedPercent: Double?, resetsAt: Date?) {
+            self.tier = tier
+            self.usedPercent = usedPercent
+            self.resetsAt = resetsAt
+        }
+    }
+
+    public let usedPercent: Double
+    public let capacity: Double
+    public let usedCapacity: Double
+    public let included: Int
+    public let excluded: Int
+    /// The soonest reset among the included accounts.
+    public let resetsAt: Date?
+
+    public static func calculate(_ members: [Member]) -> Self? {
+        let included = members.compactMap { member -> (capacity: Double, used: Double, resetsAt: Date?)? in
+            guard let capacity = member.tier?.capacity, let used = member.usedPercent, used.isFinite, used >= 0
+            else { return nil }
+            return (capacity, used, member.resetsAt)
+        }
+        guard !included.isEmpty else { return nil }
+        let capacity = included.reduce(0) { $0 + $1.capacity }
+        let used = included.reduce(0) { $0 + $1.capacity * $1.used / 100 }
+        return Self(
+            usedPercent: used / capacity * 100,
+            capacity: capacity,
+            usedCapacity: used,
+            included: included.count,
+            excluded: members.count - included.count,
+            resetsAt: included.compactMap(\.resetsAt).min())
+    }
 }
 
 public struct QuotaWindow: Codable, Sendable, Equatable {
@@ -111,33 +182,21 @@ public struct ProxyhubReading: Sendable {
 public struct PoolQuota: Codable, Sendable {
     public let provider: Provider
     public let key: String
-    public let usedPercent: Double
-    public let capacity: Double
-    public let usedCapacity: Double
-    public let included: Int
-    public let excluded: Int
-    public let resetsAt: Date?
+    public let pool: WeightedPool
+
+    public var usedPercent: Double { self.pool.usedPercent }
+    public var capacity: Double { self.pool.capacity }
+    public var usedCapacity: Double { self.pool.usedCapacity }
+    public var included: Int { self.pool.included }
+    public var excluded: Int { self.pool.excluded }
+    public var resetsAt: Date? { self.pool.resetsAt }
 
     public static func calculate(accounts: [AccountQuota], provider: Provider, key: String) -> Self? {
-        let candidates = accounts.filter { $0.provider == provider }
-        let included = candidates.compactMap { account -> (Double, QuotaWindow)? in
-            guard account.error == nil, let capacity = account.tier?.capacity,
-                  let window = account.windows.first(where: { $0.key == key }),
-                  window.usedPercent.isFinite, window.usedPercent >= 0 else { return nil }
-            return (capacity, window)
+        let members = accounts.filter { $0.provider == provider }.map { account in
+            let window = account.error == nil ? account.windows.first { $0.key == key } : nil
+            return WeightedPool.Member(tier: account.tier, usedPercent: window?.usedPercent, resetsAt: window?.resetsAt)
         }
-        guard !included.isEmpty else { return nil }
-        let capacity = included.reduce(0) { $0 + $1.0 }
-        let used = included.reduce(0) { $0 + $1.0 * $1.1.usedPercent / 100 }
-        return Self(
-            provider: provider,
-            key: key,
-            usedPercent: used / capacity * 100,
-            capacity: capacity,
-            usedCapacity: used,
-            included: included.count,
-            excluded: candidates.count - included.count,
-            resetsAt: included.compactMap(\.1.resetsAt).min())
+        return WeightedPool.calculate(members).map { Self(provider: provider, key: key, pool: $0) }
     }
 }
 

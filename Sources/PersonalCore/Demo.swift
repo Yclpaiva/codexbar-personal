@@ -44,7 +44,7 @@ public enum Demo {
     }
 
     public static func antigravityPool(now: Date = Date()) -> AntigravityPool {
-        AntigravityPool(accounts: [self.antigravity(now: now)], source: .proxyhub)
+        AntigravityPool(accounts: [self.antigravity(now: now)], next: "studio@example.com", source: .proxyhub)
     }
 
     public static func antigravity(now: Date = Date()) -> AntigravityQuota {
@@ -63,6 +63,6 @@ public enum Demo {
             AntigravityGroup(name: "Claude and GPT models", windows: [
                 window("3p-weekly", 46, weekly: true), window("3p-5h", 15, weekly: false),
             ]),
-        ])
+        ], account: "studio@example.com", tier: .twenty)
     }
 }

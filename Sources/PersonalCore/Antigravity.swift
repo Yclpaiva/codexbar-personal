@@ -15,21 +15,33 @@ public struct AntigravityQuota: Codable, Sendable {
     public let groups: [AntigravityGroup]
     /// Google account signed in to agy when the report ran; nil when it could not be read.
     public let account: String?
+    /// The account's plan from Proxyhub; nil for the local agy report, which does not name it.
+    public let tier: Tier?
 
-    public init(updatedAt: Date, groups: [AntigravityGroup], account: String? = nil) {
+    public init(updatedAt: Date, groups: [AntigravityGroup], account: String? = nil, tier: Tier? = nil) {
         self.updatedAt = updatedAt
         self.groups = groups
         self.account = account
+        self.tier = tier
     }
 
     /// Usage of the shared Gemini and Claude/GPT groups for a window (10080 or 300 minutes).
     /// Model-specific extras such as Argon have their own allowance and stay in the menu instead
     /// of driving the headline.
     public func usedPercent(minutes: Int, now: Date = Date()) -> Double? {
+        self.binding(minutes: minutes, now: now).map { Self.used($0, now: now) }
+    }
+
+    /// The shared window of that length with the least room left, which is what limits the account. On a tie
+    /// the window with a reset still ahead wins, so a window whose reset already passed does not hide the next one.
+    public func binding(minutes: Int, now: Date = Date()) -> QuotaWindow? {
         let windows = self.groups.flatMap(\.windows).filter { $0.minutes == minutes }
         let suffix = minutes == 10080 ? "weekly" : "5h"
         let shared = windows.filter { ["gemini-\(suffix)", "3p-\(suffix)"].contains($0.key) }
-        return (shared.isEmpty ? windows : shared).map { Self.used($0, now: now) }.max()
+        let rank = { (window: QuotaWindow) -> (Double, Int) in
+            (Self.used(window, now: now), window.resetsAt.map { $0 > now } == true ? 1 : 0)
+        }
+        return (shared.isEmpty ? windows : shared).max { rank($0) < rank($1) }
     }
 
     /// A window whose reset passed since the reading is empty: the old percentage no longer applies.
@@ -90,11 +102,24 @@ public struct AntigravityPool: Sendable {
         self.accounts.first { $0.account != nil && $0.account == self.next } ?? self.accounts.first
     }
 
-    /// When the headline account was last read, which is what the menu bar figure comes from.
-    public var updatedAt: Date? { self.headline?.updatedAt }
+    /// When the oldest account was last read: the pool adds every account, so one account that stopped being
+    /// read makes the whole figure stale.
+    public var updatedAt: Date? { self.accounts.map(\.updatedAt).min() }
+
+    /// Every account weighted by its plan, as the Claude and Codex pools are (`WeightedPool`). The local agy
+    /// report holds one login and no plan, so that account alone is the pool.
+    public func pool(_ window: BarWindow, now: Date = Date()) -> WeightedPool? {
+        WeightedPool.calculate(self.accounts.map { quota in
+            let binding = quota.binding(minutes: window.minutes, now: now)
+            return WeightedPool.Member(
+                tier: self.source == .agy ? .one : quota.tier,
+                usedPercent: binding.map { AntigravityQuota.used($0, now: now) },
+                resetsAt: binding?.resetsAt.flatMap { $0 > now ? $0 : nil })
+        })
+    }
 }
 
-/// Parses Proxyhub's `/taproot/api/v1/quota/current` and `/antigravity/route`. The relay names
+/// Parses Proxyhub's `/taproot/api/v1/quota/current`, `/accounts` (each account's plan) and `/antigravity/route`. The relay names
 /// windows `agy_<bucket id>` with `-` turned into `_`, so `agy_gemini_weekly` is bucket `gemini-weekly`.
 public enum AntigravityProxyParser {
     private struct Current: Decodable { let accounts: [Account] }
@@ -117,16 +142,17 @@ public enum AntigravityProxyParser {
     /// Each account's `updatedAt` is its newest `observedAt`. Ingest writes an unchanged window again
     /// after five minutes, so that is when the account was last read, give or take those minutes.
     /// Emails are compared lowercased: the quota index is lowercased, the route keeps Google's casing.
-    public static func pool(quota: Data, route: Data?) throws -> AntigravityPool {
+    public static func pool(quota: Data, route: Data?, plans: Data? = nil) throws -> AntigravityPool {
+        let plans = plans.map(QuotaParser.proxyhubPlans) ?? [:]
         let accounts = try JSONDecoder().decode(Current.self, from: quota).accounts
             .filter { $0.provider == "antigravity" && $0.authIndex.hasPrefix("ext:antigravity:") }
-            .compactMap(self.account)
+            .compactMap { self.account($0, tier: MenuProvider.antigravity.tier(plan: plans[$0.authIndex])) }
             .sorted { ($0.account ?? "") < ($1.account ?? "") }
         let next = route.flatMap { try? JSONDecoder().decode(Route.self, from: $0).account?.lowercased() }
         return AntigravityPool(accounts: accounts, next: next, source: .proxyhub)
     }
 
-    private static func account(_ account: Account) -> AntigravityQuota? {
+    private static func account(_ account: Account, tier: Tier?) -> AntigravityQuota? {
         var groups: [String: [QuotaWindow]] = [:]
         for window in account.windows {
             guard window.window.hasPrefix("agy_"), (0...1).contains(window.utilization),
@@ -153,7 +179,8 @@ public enum AntigravityProxyParser {
                     name: names[family] ?? family.replacingOccurrences(of: "_", with: " ").capitalized,
                     windows: groups[family]!.sorted { ($0.minutes ?? 0) > ($1.minutes ?? 0) })
             },
-            account: String(account.authIndex.dropFirst("ext:antigravity:".count)).lowercased())
+            account: String(account.authIndex.dropFirst("ext:antigravity:".count)).lowercased(),
+            tier: tier)
     }
 
     private static func date(_ text: String) -> Date? {
@@ -180,11 +207,14 @@ public actor AntigravityProxyClient {
         self.transport = transport
     }
 
-    /// The route only marks the next account, so its failure leaves the readings in place.
+    /// The plans weight the pool, so without them the read fails like a missing quota (the app keeps the last pool
+    /// or falls back to agy) instead of leaving every account outside the pool. The route only marks the next
+    /// account, so its failure leaves the readings in place.
     public func fetch() async throws -> AntigravityPool {
         let quota = try await self.get("quota/current")
+        let plans = try await self.get("accounts")
         let route = try? await self.get("antigravity/route")
-        let pool = try AntigravityProxyParser.pool(quota: quota, route: route)
+        let pool = try AntigravityProxyParser.pool(quota: quota, route: route, plans: plans)
         guard !pool.accounts.isEmpty else { throw PersonalError.invalidResponse }
         return pool
     }

@@ -359,7 +359,14 @@ struct PersonalCoreTests {
         """#.utf8)
         // The route keeps Google's casing; the quota index is lowercased.
         let route = Data(#"{"account":"Bob@Example.com","reason":"soonest_reset","accounts":[]}"#.utf8)
-        let pool = try AntigravityProxyParser.pool(quota: quota, route: route)
+        let plans = Data(#"""
+        {"accounts":[
+          {"authIndex":"ext:antigravity:alice@example.com","provider":"antigravity","plan":"ultra"},
+          {"authIndex":"ext:antigravity:bob@example.com","provider":"antigravity","plan":"pro"}
+        ]}
+        """#.utf8)
+        let pool = try AntigravityProxyParser.pool(quota: quota, route: route, plans: plans)
+        try expect(pool.accounts.map(\.tier) == [.twenty, .one])
         try expect(pool.source == .proxyhub && pool.accounts.map(\.account) == ["alice@example.com", "bob@example.com"])
         try expect(pool.headline?.account == "bob@example.com")
         let alice = try require(pool.accounts.first)
@@ -370,7 +377,7 @@ struct PersonalCoreTests {
         try expect(alice.groups[0].windows[0].resetsAt == ISO8601DateFormatter().date(from: "2026-12-13T02:13:53Z"))
         try expect(pool.accounts[1].groups.map(\.name) == ["Gemini Models", "Claude and GPT models"])
         try expect(pool.accounts[1].updatedAt > Date(timeIntervalSince1970: 1_796_910_000))
-        try expect(pool.updatedAt == pool.accounts[1].updatedAt)
+        try expect(pool.updatedAt == pool.accounts.map(\.updatedAt).min())
         // Bob's Gemini 5h window reset after it was read at 50%, so the headline no longer counts it.
         let later = try require(ISO8601DateFormatter().date(from: "2026-12-10T14:00:00Z"))
         try expect(pool.headline?.usedPercent(minutes: 300, now: later) == 0)
@@ -379,19 +386,78 @@ struct PersonalCoreTests {
         let unrouted = try AntigravityProxyParser.pool(quota: quota, route: Data("not json".utf8))
         try expect(unrouted.next == nil && unrouted.headline?.account == "alice@example.com")
 
-        let transport = AntigravityTransport(quota: quota, route: route)
+        let transport = AntigravityTransport(quota: quota, route: route, plans: plans)
         let read = try await AntigravityProxyClient(base: require(URL(string: "http://127.0.0.1:8317")), transport: transport)
             .fetch()
         try expect(read.accounts.count == 2 && read.next == "bob@example.com")
+        try expect(read.accounts.map(\.tier) == [.twenty, .one])
         let requests = await transport.requests
-        try expect(requests.compactMap(\.url?.path) == ["/taproot/api/v1/quota/current", "/taproot/api/v1/antigravity/route"])
+        try expect(requests.compactMap(\.url?.path) == [
+            "/taproot/api/v1/quota/current", "/taproot/api/v1/accounts", "/taproot/api/v1/antigravity/route",
+        ])
         try expect(requests.allSatisfy { $0.value(forHTTPHeaderField: "Authorization") == nil })
+        // Without the plans no account could be weighted, so the read fails instead of emptying the pool.
+        let planless = AntigravityTransport(quota: quota, route: route, plans: plans, failing: "accounts")
+        do {
+            _ = try await AntigravityProxyClient(base: require(URL(string: "http://127.0.0.1:8317")), transport: planless)
+                .fetch()
+            throw CheckFailure(description: "a failed plan read must not replace the pool")
+        } catch is PersonalError {}
         let empty = AntigravityTransport(quota: Data(#"{"accounts":[]}"#.utf8), route: route)
         do {
             _ = try await AntigravityProxyClient(base: require(URL(string: "http://127.0.0.1:8317")), transport: empty).fetch()
             throw CheckFailure(description: "an empty Proxyhub answer must fall back to agy")
         } catch is PersonalError {}
         try expectThrows { try AntigravityProxyClient(base: require(URL(string: "http://example.com:8317"))) }
+    }
+
+    func `antigravity pool weights each account by its plan like claude and codex`() throws {
+        try expect(Tier.antigravity("ultra") == .twenty && Tier.antigravity("Pro") == .one)
+        try expect(Tier.antigravity("free") == .free && Tier.antigravity("plus") == nil && Tier.antigravity(nil) == nil)
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        func account(_ email: String, _ tier: Tier?, weekly: Double, threeP: Double = 0) -> AntigravityQuota {
+            AntigravityQuota(updatedAt: now, groups: [
+                AntigravityGroup(name: "Gemini Models", windows: [QuotaWindow(
+                    key: "gemini-weekly", label: "7d", usedPercent: weekly,
+                    resetsAt: now.addingTimeInterval(86400), minutes: 10080)]),
+                AntigravityGroup(name: "Claude and GPT models", windows: [QuotaWindow(
+                    key: "3p-weekly", label: "7d", usedPercent: threeP,
+                    resetsAt: now.addingTimeInterval(3 * 86400), minutes: 10080)]),
+            ], account: email, tier: tier)
+        }
+        // An Ultra (20x) account at 95% and a Pro (1x) account at 0% is 19x of 21x, not the 47.5% average.
+        let pool = AntigravityPool(
+            accounts: [account("ultra@example.com", .twenty, weekly: 95), account("pro@example.com", .one, weekly: 0)],
+            source: .proxyhub)
+        let weekly = try require(pool.pool(.week, now: now))
+        try expect(weekly.capacity == 21 && abs(weekly.usedCapacity - 19) < 0.0001)
+        try expect(abs(weekly.usedPercent - 1900.0 / 21) < 0.0001)
+        try expect(weekly.resetsAt == now.addingTimeInterval(86400))
+        try expect(pool.pool(.fiveHours, now: now) == nil)
+        // The menu bar reads that same weighted pool.
+        try expect(abs((Usage.percent(.antigravity, window: .week, snapshot: nil, antigravity: pool) ?? -1)
+            - 1900.0 / 21) < 0.0001)
+        // The tighter shared group binds each account; an account without a plan stays outside the pool.
+        let mixed = AntigravityPool(
+            accounts: [account("pro@example.com", .one, weekly: 10, threeP: 60), account("x@example.com", nil, weekly: 99)],
+            source: .proxyhub)
+        let bound = try require(mixed.pool(.week, now: now))
+        try expect(bound.usedPercent == 60 && bound.included == 1 && bound.excluded == 1)
+        // The local agy report names no plan; its single account is the pool.
+        let local = AntigravityPool(accounts: [account("me@example.com", nil, weekly: 40)], source: .agy)
+        try expect(local.pool(.week, now: now)?.usedPercent == 40)
+        // Gemini reset since its reading and Claude/GPT sits at 0%: the tie binds on the window still ahead.
+        let tied = AntigravityQuota(updatedAt: now, groups: [
+            AntigravityGroup(name: "Gemini Models", windows: [QuotaWindow(
+                key: "gemini-weekly", label: "7d", usedPercent: 80, resetsAt: now.addingTimeInterval(-60), minutes: 10080)]),
+            AntigravityGroup(name: "Claude and GPT models", windows: [QuotaWindow(
+                key: "3p-weekly", label: "7d", usedPercent: 0, resetsAt: now.addingTimeInterval(86400), minutes: 10080)]),
+        ], account: "pro@example.com", tier: .one)
+        try expect(AntigravityPool(accounts: [tied], source: .proxyhub).pool(.week, now: now)?.resetsAt
+            == now.addingTimeInterval(86400))
+        // The pool is as old as its oldest account.
+        let older = AntigravityQuota(updatedAt: now.addingTimeInterval(-3600), groups: tied.groups, tier: .twenty)
+        try expect(AntigravityPool(accounts: [tied, older], source: .proxyhub).updatedAt == now.addingTimeInterval(-3600))
     }
 
     func `antigravity runs agy with private home blocked browser and bounded time`() async throws {
@@ -549,10 +615,11 @@ struct PersonalCoreTests {
         let both = try await client.fetch()
         try expect(both.accounts.count == 1)
         let quota = try AntigravityQuota(updatedAt: Date(), groups: AntigravityParser.groups(Self.antigravityReport))
-        let fiveHours = Usage.percent(.antigravity, window: .fiveHours, snapshot: both, antigravity: quota)
+        let local = AntigravityPool(accounts: [quota], source: .agy)
+        let fiveHours = Usage.percent(.antigravity, window: .fiveHours, snapshot: both, antigravity: local)
         try expect(abs((fiveHours ?? -1) - 10) < 0.0001)
         try expect(Usage.percent(.codex, window: .week, snapshot: both, antigravity: nil) == 20)
-        try expect(Usage.percent(.claude, window: .week, snapshot: both, antigravity: quota) == nil)
+        try expect(Usage.percent(.claude, window: .week, snapshot: both, antigravity: local) == nil)
     }
 
     func `saved limit resets count only usable grants and credits soonest first`() throws {
@@ -721,15 +788,26 @@ private actor AntigravityTransport: HTTPTransport {
     var requests: [URLRequest] = []
     let quota: Data
     let route: Data
+    let plans: Data
+    /// Last path component answered with a 503.
+    let failing: String?
 
-    init(quota: Data, route: Data) {
+    init(quota: Data, route: Data, plans: Data = Data(#"{"accounts":[]}"#.utf8), failing: String? = nil) {
         self.quota = quota
         self.route = route
+        self.plans = plans
+        self.failing = failing
     }
 
     func response(to request: URLRequest) async throws -> HTTPReply {
         self.requests.append(request)
-        return HTTPReply(status: 200, data: request.url?.lastPathComponent == "route" ? self.route : self.quota)
+        if request.url?.lastPathComponent == self.failing { return HTTPReply(status: 503, data: Data()) }
+        let data = switch request.url?.lastPathComponent {
+        case "route": self.route
+        case "accounts": self.plans
+        default: self.quota
+        }
+        return HTTPReply(status: 200, data: data)
     }
 }
 
@@ -800,6 +878,8 @@ struct PersonalCoreCheckRunner {
             print("PASS antigravity reads only the email from the agy keychain login")
             try await checks.`antigravity reads every account from proxyhub and marks the routed one`()
             print("PASS antigravity reads every account from proxyhub and marks the routed one")
+            try checks.`antigravity pool weights each account by its plan like claude and codex`()
+            print("PASS antigravity pool weights each account by its plan like claude and codex")
             try await checks.`antigravity runs agy with private home blocked browser and bounded time`()
             print("PASS antigravity runs agy with private home blocked browser and bounded time")
             try checks.`settings keep new providers visible and fall back when the chosen one is hidden`()
@@ -812,7 +892,7 @@ struct PersonalCoreCheckRunner {
             print("PASS hidden proxy providers cost no account reads")
             try checks.`saved limit resets count only usable grants and credits soonest first`()
             print("PASS saved limit resets count only usable grants and credits soonest first")
-            print("21 behavior checks passed")
+            print("22 behavior checks passed")
         } catch {
             print("FAIL: \(error)")
             exit(1)

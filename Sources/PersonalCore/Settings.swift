@@ -182,14 +182,14 @@ public struct PersonalSettings: Equatable, Sendable {
 }
 
 public enum Usage {
-    /// Used percentage for a provider window: the weighted proxy pool, or Antigravity's shared groups.
+    /// Used percentage for a provider window: its pool weighted by plan (`WeightedPool`), for every provider.
     public static func percent(
         _ provider: MenuProvider,
         window: BarWindow,
         snapshot: QuotaSnapshot?,
-        antigravity: AntigravityQuota?) -> Double?
+        antigravity: AntigravityPool?) -> Double?
     {
-        guard let proxy = provider.proxy else { return antigravity?.usedPercent(minutes: window.minutes) }
+        guard let proxy = provider.proxy else { return antigravity?.pool(window)?.usedPercent }
         return snapshot?.pools.first { $0.provider == proxy && $0.key == window.rawValue }?.usedPercent
     }
 }

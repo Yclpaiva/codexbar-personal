@@ -114,8 +114,8 @@ the menu on that tab at once, so the menu measures the new content, and the
 menu later opens on the last tab. Overview lists one row per provider; clicking
 a row opens its tab. Claude and
 Codex show the weighted 7d and 5h pools and the accounts; Claude adds a weighted
-Fable pool from each account's weekly Fable limit. Antigravity shows every group
-the CLI reports.
+Fable pool from each account's weekly Fable limit. Antigravity shows its weighted
+7d and 5h pools, then every group the CLI reports for each account.
 
 Saved limit resets (Claude's "Reset for free" and Codex rate-limit reset
 credits) show under the pools as a count with the next expiry, next to each
@@ -164,6 +164,13 @@ open -n '.build/app/CodexBar Personal.app' --args --demo
   Claude Max 20x counts as 10x capacity, following the author's existing policy.
   Codex plans count as multiples of Plus, per OpenAI's 2026-11-08 figures:
   Plus 1x, Pro 100 (`prolite`) 10x, Pro 200 (`pro`) 20x, Pro 500 (`promax`) 50x.
+  Antigravity plans count as multiples of Google AI Pro, per Google's 2026-05-19
+  plan change: Pro 1x and Ultra 20x. Proxyhub names an Ultra account `ultra`
+  without its 5x or 20x level, so Ultra counts as 20x, the Ultra plan in use.
+- Every provider's pool is weighted this way. A provider's plans map to
+  multiples in `MenuProvider.tier(plan:)`, which has no default case, so a new
+  provider does not compile until it has its multiples, and its pool goes
+  through `WeightedPool`, as Claude's and Codex's do.
   Unknown plans, Free accounts, missing windows, and failed accounts are excluded
   from weighted pools and remain visible individually.
 - The menu uses native AppKit controls; only the provider grid and usage rows are
@@ -189,8 +196,10 @@ avoids counting overlapping native and proxy usage twice.
 
 ## Antigravity
 
-Antigravity's usage, in the grid and the menu bar, is the highest of the shared
-Gemini and Claude/GPT groups for the window. Its tab lists every group the CLI
+Antigravity's usage, in the grid and the menu bar, is its pool weighted by plan,
+as for Claude and Codex. Each account counts with the highest of its shared
+Gemini and Claude/GPT groups for the window, so a 20x Ultra account at 95% and a
+1x Pro account at 0% make 19x of 21x, 90%. Its tab lists every group the CLI
 reports, including model-specific extras such as Argon, with five-hour and
 weekly windows and resets. Extras have their own allowance and do not drive the
 headline.
@@ -199,17 +208,18 @@ Quotas come from Proxyhub, which reads each Antigravity account's quota as
 `agy` calls pass through its relay, and every 15 minutes for accounts no
 session uses (its `agy-refresh.timer`). The tab shows one block per Google
 account, starting with the one Proxyhub's route sends the next `agy` session
-to, which also drives the headline. The app reads
-`/taproot/api/v1/quota/current` and `/taproot/api/v1/antigravity/route` on the
+to. The app reads `/taproot/api/v1/quota/current`, `/taproot/api/v1/accounts`
+(each account's plan) and `/taproot/api/v1/antigravity/route` on the
 proxy's loopback address; that API takes no key, so no credential is sent.
-Each account shows when Proxyhub last read it. When the headline account's
-reading is more than 30 minutes plus one menu refresh old, the menu bar marks Antigravity as stale,
+Each account shows when Proxyhub last read it. The pool adds every account, so
+when any account's reading is more than 30 minutes plus one menu refresh old, the
+menu bar marks Antigravity as stale,
 which usually means the refresh timer stopped or that login no longer works. A
 window whose reset has passed since its reading counts as empty, in the tab and
 in the headline. The read runs separately from Claude and Codex, so a slow
 Proxyhub never delays them.
 
-When Proxyhub cannot answer, the tab falls back to the signed-in `agy` CLI's own
+When Proxyhub cannot answer, including when the plans cannot be read, the tab falls back to the signed-in `agy` CLI's own
 report, `agy -p /usage --output-format json`, which sends no model prompt:
 
 - `ANTIGRAVITY_CLI_PATH` selects the executable. Otherwise `~/.local/bin/agy`,

@@ -189,11 +189,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: Status item
 
     private func usage(_ provider: MenuProvider, _ window: BarWindow) -> Double? {
-        Usage.percent(provider, window: window, snapshot: self.snapshot, antigravity: self.antigravityPool?.headline)
+        Usage.percent(provider, window: window, snapshot: self.snapshot, antigravity: self.antigravityPool)
     }
 
     /// Proxyhub's reading of an idle Antigravity account comes from the host's 15-minute timer and is
-    /// then up to one menu refresh old, so it counts as stale only after a missed run. A Claude or Codex
+    /// then up to one menu refresh old, so the pool counts as stale only after a missed run on its oldest account. A Claude or Codex
     /// account kept on an older Proxyhub reading, because its own read was rate limited, marks its provider
     /// stale too.
     private func isStale(_ provider: MenuProvider) -> Bool {
@@ -312,10 +312,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return self.snapshot?.pools.first { $0.provider == proxy && $0.key == "7d" }
                 .map { Display.reset($0.resetsAt) } ?? L10n.tr("no data")
         }
-        let weekly = self.antigravityPool?.headline?.groups.flatMap(\.windows)
-            .filter { ["gemini-weekly", "3p-weekly"].contains($0.key) }
-            .max { AntigravityQuota.used($0) < AntigravityQuota.used($1) }
-        return weekly.map(self.antigravityReset) ?? L10n.tr("no data")
+        return self.antigravityPool?.pool(.week).map { Display.reset($0.resetsAt) } ?? L10n.tr("no data")
     }
 
     private func addProxy(_ provider: Provider) {
@@ -327,16 +324,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let pool = snapshot.pools.first(where: { $0.provider == provider && $0.key == key }) else {
                 continue
             }
-            let used = String(format: "%.2f", locale: Locale.current, pool.usedCapacity)
-            let accounts = pool.included == 1 ? L10n.tr("1 account") : L10n.tr("%ld accounts", pool.included)
-            let excluded = pool.excluded > 0 ? " · " + L10n.tr("%ld outside the pool", pool.excluded) : ""
-            let capacity = Int(pool.capacity)
-            self.meter(
-                title: key == "7d" ? L10n.tr("Weekly · %@x of %ldx", used, capacity)
-                    : key == "fable" ? L10n.tr("Fable · %@x of %ldx", used, capacity)
-                    : L10n.tr("5 hours · %@x of %ldx", used, capacity),
-                percent: pool.usedPercent,
-                detail: "\(Display.reset(pool.resetsAt)) · \(accounts)\(excluded)")
+            self.poolMeter(key, pool.pool)
         }
         let accounts = snapshot.accounts.filter { $0.provider == provider }
         let allResets = accounts.flatMap { $0.resetCredits ?? [] }
@@ -399,6 +387,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         self.heading(L10n.tr("Updated at %@", snapshot.updatedAt.formatted(date: .omitted, time: .shortened)))
     }
 
+    /// One pool meter, the same for every provider: used and total capacity in plan multiples.
+    private func poolMeter(_ key: String, _ pool: WeightedPool) {
+        let used = String(format: "%.2f", locale: Locale.current, pool.usedCapacity)
+        let accounts = pool.included == 1 ? L10n.tr("1 account") : L10n.tr("%ld accounts", pool.included)
+        let excluded = pool.excluded > 0 ? " · " + L10n.tr("%ld outside the pool", pool.excluded) : ""
+        let capacity = Int(pool.capacity)
+        self.meter(
+            title: key == "7d" ? L10n.tr("Weekly · %@x of %ldx", used, capacity)
+                : key == "fable" ? L10n.tr("Fable · %@x of %ldx", used, capacity)
+                : L10n.tr("5 hours · %@x of %ldx", used, capacity),
+            percent: pool.usedPercent,
+            detail: "\(Display.reset(pool.resetsAt)) · \(accounts)\(excluded)")
+    }
+
     private func antigravityReset(_ window: QuotaWindow) -> String {
         window.resetsAt.map { $0 <= Date() } == true ? L10n.tr("reset since this reading") : Display.reset(window.resetsAt)
     }
@@ -412,13 +414,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if self.antigravityTask != nil { self.heading(L10n.tr("Checking Antigravity…")) }
             return
         }
+        // The local agy report has one login and no plan, so only Proxyhub's accounts form a weighted pool.
+        if pool.source == .proxyhub {
+            let meters = [BarWindow.week, .fiveHours].compactMap { window in pool.pool(window).map { (window, $0) } }
+            for (window, weighted) in meters { self.poolMeter(window.rawValue, weighted) }
+            if !meters.isEmpty { self.menu.addItem(.separator()) }
+        }
         let next = pool.headline?.account
         let accounts = pool.accounts.sorted { ($0.account == next ? 0 : 1, $0.account ?? "") < ($1.account == next ? 0 : 1, $1.account ?? "") }
         for (index, quota) in accounts.enumerated() {
             if index > 0 { self.menu.addItem(.separator()) }
             if let account = quota.account {
+                let label = pool.source == .proxyhub ? "\(quota.tier?.rawValue ?? "?") · \(account)" : account
                 self.heading(pool.source == .proxyhub && account == pool.next
-                    ? L10n.tr("%@ · next session", account) : account)
+                    ? L10n.tr("%@ · next session", label) : label)
             }
             self.addAntigravityGroups(quota)
             let today = Calendar.current.isDateInToday(quota.updatedAt)

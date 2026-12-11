@@ -248,8 +248,10 @@ public actor ProxyClient {
 
     /// Proxyhub's plan first; then the Codex token's plan or the Claude profile.
     private func tier(_ file: Credential, provider: Provider, plan: String?) async -> Tier? {
-        if provider == .codex { return Tier.codex(plan) ?? Tier.codex(file.id_token?.chatgpt_plan_type) }
-        if let tier = Tier.claude(plan) { return tier }
+        if provider == .codex {
+            return MenuProvider.codex.tier(plan: plan) ?? Tier.codex(file.id_token?.chatgpt_plan_type)
+        }
+        if let tier = MenuProvider.claude.tier(plan: plan) { return tier }
         return await self.claudeTier(file)
     }
 
