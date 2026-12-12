@@ -7,8 +7,6 @@ public struct NewModel: Decodable, Equatable, Sendable {
     public let name: String
     public let seenAt: Date
 
-    enum CodingKeys: String, CodingKey { case provider, id, name, seenAt = "seen_at" }
-
     public init(provider: String, id: String, name: String, seenAt: Date) {
         self.provider = provider
         self.id = id

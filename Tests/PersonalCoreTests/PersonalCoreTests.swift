@@ -415,8 +415,8 @@ struct PersonalCoreTests {
         let data = Data(
             #"""
             {"models":[
-              {"provider":"claude","id":"claude-b","name":"Claude B","seen_at":"2026-12-12T03:00:00Z"},
-              {"provider":"antigravity","id":"gemini-c","name":"","seen_at":"2026-12-12T04:00:00Z"}
+              {"provider":"claude","id":"claude-b","name":"Claude B","seenAt":"2026-12-12T03:00:00Z"},
+              {"provider":"antigravity","id":"gemini-c","name":"","seenAt":"2026-12-12T04:00:00Z"}
             ]}
             """#.utf8)
         let models = try NewModels.parse(data)
