@@ -26,6 +26,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var antigravityError: String?
     private var timer: Timer?
     private var lastAttempt: Date?
+    /// Models Proxyhub's model watch announced. The menu bar item blinks until the menu opens after a new one.
+    private var newModelsClient: NewModelsClient?
+    private var newModels: [NewModel] = []
+    private var newModelsTask: Task<Void, Never>?
+    private var blinkTimer: Timer?
 
     private var dashboard: DashboardController?
     private var settingsWindow: SettingsController?
@@ -48,6 +53,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.antigravityPool = Demo.antigravityPool()
         } else {
             self.antigravityProxy = proxyBaseURL().flatMap { try? AntigravityProxyClient(base: $0) }
+            self.newModelsClient = proxyBaseURL().flatMap { try? NewModelsClient(base: $0) }
             self.antigravity = AntigravityClient.locate().map { AntigravityClient(executable: $0) }
             do {
                 self.proxy = try client()
@@ -90,7 +96,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         self.refreshTask?.cancel()
         self.antigravityTask?.cancel()
+        self.newModelsTask?.cancel()
         self.timer?.invalidate()
+        self.blinkTimer?.invalidate()
         self.benchmarkTimer?.invalidate()
         self.dashboardExerciseTimer?.invalidate()
         NSWorkspace.shared.notificationCenter.removeObserver(self)
@@ -100,6 +108,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard menu === self.menu else { return }
         self.menuOpen = true
         self.rebuildMenu()
+        self.markNewModelsSeen()
     }
 
     func menuDidClose(_ menu: NSMenu) {
@@ -127,6 +136,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard !self.demo,
               force || self.lastAttempt.map({ Date().timeIntervalSince($0) >= 15 }) ?? true else { return }
         self.lastAttempt = Date()
+        self.refreshNewModels()
         let visible = self.settings.visible
         if visible.contains(.antigravity) { self.refreshAntigravity() }
         let providers = Set(visible.compactMap(\.proxy))
@@ -177,6 +187,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     .localizedDescription
             }
             self?.dataChanged()
+        }
+    }
+
+    /// A failed read keeps the last list, so a Proxyhub restart neither stops nor restarts the blinking.
+    private func refreshNewModels() {
+        guard self.newModelsTask == nil, let client = self.newModelsClient else { return }
+        self.newModelsTask = Task { [weak self] in
+            defer { self?.newModelsTask = nil }
+            guard let models = try? await client.fetch(), !Task.isCancelled, let self else { return }
+            self.newModels = models
+            if self.newModelsMark == nil { self.newModelsMark = NewModels.mark(after: models, previous: nil) }
+            self.dataChanged()
+        }
+    }
+
+    private var newModelsMark: Date? {
+        get { self.defaults.object(forKey: "newModelsSeenThrough") as? Date }
+        set { self.defaults.set(newValue, forKey: "newModelsSeenThrough") }
+    }
+
+    private var unseenModels: [NewModel] { NewModels.unseen(self.newModels, after: self.newModelsMark) }
+
+    private func markNewModelsSeen() {
+        guard !self.unseenModels.isEmpty else { return }
+        self.newModelsMark = NewModels.mark(after: self.newModels, previous: self.newModelsMark)
+        self.updateStatusItem()
+    }
+
+    /// Fades the menu bar item in and out while a new model is unseen.
+    private func updateBlink(_ blinking: Bool) {
+        guard blinking != (self.blinkTimer != nil) else { return }
+        self.blinkTimer?.invalidate()
+        self.blinkTimer = nil
+        self.statusItem?.button?.alphaValue = 1
+        guard blinking else { return }
+        self.blinkTimer = Timer.scheduledTimer(withTimeInterval: 0.6, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let button = self?.statusItem?.button else { return }
+                button.alphaValue = button.alphaValue < 1 ? 1 : 0.25
+            }
         }
     }
 
@@ -237,7 +287,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             .map { "\($0.title) · \(windows.isEmpty ? L10n.tr("no data") : L10n.tr("%@ used", windows))" }
             ?? "CodexBar Personal"
         button.toolTip? += stale ? " · \(L10n.tr("update pending"))" : ""
+        let unseen = self.unseenModels
+        button.toolTip? += unseen.first.map { " · " + L10n.tr("New model: %@", $0.title) } ?? ""
         button.setAccessibilityLabel(button.toolTip)
+        self.updateBlink(!unseen.isEmpty)
     }
 
     // MARK: Menu
@@ -247,6 +300,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !self.settings.visible.isEmpty {
             self.updateGrid()
             self.menu.addItem(self.gridItem)
+        }
+        // Announced in the last day, or not yet seen: the menu that stops the blinking still shows why.
+        for model in self.newModels where model.seenAt > Date().addingTimeInterval(-86400)
+            || self.unseenModels.contains(model)
+        {
+            self.heading(L10n.tr("New model: %@ · %@", model.title, model.providerTitle))
         }
         self.addContent()
     }

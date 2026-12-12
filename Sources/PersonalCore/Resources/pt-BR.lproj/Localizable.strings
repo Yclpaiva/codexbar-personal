@@ -100,3 +100,5 @@
 "%@ · next session" = "%@ · próxima sessão";
 "Read at %@" = "Lido às %@";
 "Checking Antigravity…" = "Consultando o Antigravity…";
+"New model: %@" = "Novo modelo: %@";
+"New model: %@ · %@" = "Novo modelo: %@ · %@";

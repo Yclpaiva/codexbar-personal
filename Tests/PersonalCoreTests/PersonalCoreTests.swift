@@ -411,6 +411,37 @@ struct PersonalCoreTests {
         try expectThrows { try AntigravityProxyClient(base: require(URL(string: "http://example.com:8317"))) }
     }
 
+    func `new models parse newest first and blink only after the first read`() async throws {
+        let data = Data(
+            #"""
+            {"models":[
+              {"provider":"claude","id":"claude-b","name":"Claude B","seen_at":"2026-12-12T03:00:00Z"},
+              {"provider":"antigravity","id":"gemini-c","name":"","seen_at":"2026-12-12T04:00:00Z"}
+            ]}
+            """#.utf8)
+        let models = try NewModels.parse(data)
+        try expect(models.map(\.id) == ["gemini-c", "claude-b"])
+        try expect(models[0].title == "gemini-c" && models[0].providerTitle == "Antigravity")
+        // No mark yet: nothing blinks, and the first read's mark covers what is already there.
+        try expect(NewModels.unseen(models, after: nil).isEmpty)
+        let mark = NewModels.mark(after: models, previous: nil)
+        try expect(mark == models[0].seenAt && NewModels.unseen(models, after: mark).isEmpty)
+        // An empty first read still sets a mark, so the next announcement blinks.
+        let empty = NewModels.mark(after: [], previous: nil)
+        try expect(NewModels.unseen(models, after: empty).count == 2)
+        try expect(NewModels.unseen(models, after: models[1].seenAt).map(\.id) == ["gemini-c"])
+        try expectThrows { try NewModels.parse(Data("{}".utf8)) }
+
+        let transport = NewModelsTransport(body: data)
+        let read = try await NewModelsClient(base: require(URL(string: "http://127.0.0.1:8317")), transport: transport)
+            .fetch()
+        try expect(read == models)
+        let requests = await transport.requests
+        try expect(requests.compactMap(\.url?.path) == ["/taproot/api/v1/models/new"])
+        try expect(requests.allSatisfy { $0.value(forHTTPHeaderField: "Authorization") == nil })
+        try expectThrows { try NewModelsClient(base: require(URL(string: "http://example.com:8317"))) }
+    }
+
     func `antigravity pool weights each account by its plan like claude and codex`() throws {
         try expect(Tier.antigravity("ultra") == .twenty && Tier.antigravity("Pro") == .one)
         try expect(Tier.antigravity("free") == .free && Tier.antigravity("plus") == nil && Tier.antigravity(nil) == nil)
@@ -784,6 +815,18 @@ private actor FixtureTransport: HTTPTransport {
     }
 }
 
+private actor NewModelsTransport: HTTPTransport {
+    var requests: [URLRequest] = []
+    let body: Data
+
+    init(body: Data) { self.body = body }
+
+    func response(to request: URLRequest) async throws -> HTTPReply {
+        self.requests.append(request)
+        return HTTPReply(status: 200, data: self.body)
+    }
+}
+
 private actor AntigravityTransport: HTTPTransport {
     var requests: [URLRequest] = []
     let quota: Data
@@ -872,6 +915,8 @@ struct PersonalCoreCheckRunner {
             print("PASS proxyhub readings keep an account whose own usage read is rate limited")
             try checks.`proxyhub windows match the usage reads and drop placeholders and dropped windows`()
             print("PASS proxyhub windows match the usage reads and drop placeholders and dropped windows")
+            try await checks.`new models parse newest first and blink only after the first read`()
+            print("PASS new models parse newest first and blink only after the first read")
             try checks.`antigravity converts remaining fractions and keeps model extras out of the headline`()
             print("PASS antigravity converts remaining fractions and keeps model extras out of the headline")
             try checks.`antigravity reads only the email from the agy keychain login`()
