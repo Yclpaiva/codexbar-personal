@@ -73,6 +73,14 @@ submenu shows when it was read, and the menu bar marks the provider stale. A
 refused credential still shows its error and leaves the pools. An account the
 proxy has no reading for still gets its plan from the proxy.
 
+When Proxyhub's model watch finds a new model on the Codex, Claude or
+Antigravity list, the menu bar item blinks until you open the menu, which then
+lists it at the top for a day. The app reads `/taproot/api/v1/models/new` on
+every refresh, so a new model shows up within Proxyhub's 10-minute read plus the
+app's refresh interval; Antigravity models show up when the Antigravity CLI
+starts through Proxyhub's relay. Models announced before the app first read the
+list do not blink.
+
 ## Languages
 
 The interface follows the language order in System Settings: English, or
