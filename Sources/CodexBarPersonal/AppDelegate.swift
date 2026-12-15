@@ -13,6 +13,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         : .standard
     private lazy var settings = PersonalSettings.load(from: self.defaults)
     private var menuOpen = false
+    private var reopeningForTab = false
+    private var focusedModel: NewModel?
 
     private var proxy: ProxyClient?
     private var snapshot: QuotaSnapshot?
@@ -27,9 +29,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var timer: Timer?
     private var lastAttempt: Date?
     /// Models Proxyhub's model watch announced. The menu bar item blinks until the menu opens after a new one.
+    private static let newModelsInterval: TimeInterval = 30
+    private static let newModelsStateKey = "modelAnnouncements"
+    private static let legacyModelMarkKey = "newModelsSeenThrough"
     private var newModelsClient: NewModelsClient?
     private var newModels: [NewModel] = []
     private var newModelsTask: Task<Void, Never>?
+    private var newModelsTimer: Timer?
+    private var modelNotificationsTask: Task<Void, Never>?
+    private lazy var modelAnnouncements = self.defaults.data(forKey: Self.newModelsStateKey)
+        .flatMap { try? JSONDecoder().decode(ModelAnnouncements.self, from: $0) }
     private var blinkTimer: Timer?
 
     private var dashboard: DashboardController?
@@ -47,11 +56,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         self.statusItem = item
         self.gridItem.view = self.grid
         self.grid.onSelect = { [weak self] tab in self?.select(tab) }
-        if !self.demo { ResetReminders.shared.start(open: { proxyAccountsURL().map { NSWorkspace.shared.open($0) } }) }
         if self.demo {
             self.snapshot = Demo.snapshot()
             self.antigravityPool = Demo.antigravityPool()
         } else {
+            AppNotifications.shared.start(
+                openResets: { [weak self] in self?.openProxyhubAccounts() },
+                openModels: { [weak self] in self?.showMenu(focused: $0) })
             self.antigravityProxy = proxyBaseURL().flatMap { try? AntigravityProxyClient(base: $0) }
             self.newModelsClient = proxyBaseURL().flatMap { try? NewModelsClient(base: $0) }
             self.antigravity = AntigravityClient.locate().map { AntigravityClient(executable: $0) }
@@ -61,6 +72,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.proxyError = error.localizedDescription
             }
         }
+        self.startModelPolling()
         self.refresh(force: true)
         self.scheduleTimer()
         NSWorkspace.shared.notificationCenter.addObserver(
@@ -97,6 +109,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         self.refreshTask?.cancel()
         self.antigravityTask?.cancel()
         self.newModelsTask?.cancel()
+        self.modelNotificationsTask?.cancel()
+        self.newModelsTimer?.invalidate()
         self.timer?.invalidate()
         self.blinkTimer?.invalidate()
         self.benchmarkTimer?.invalidate()
@@ -108,16 +122,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard menu === self.menu else { return }
         self.menuOpen = true
         self.rebuildMenu()
-        self.markNewModelsSeen()
+        if !self.reopeningForTab { self.markNewModelsSeen() }
     }
 
     func menuDidClose(_ menu: NSMenu) {
-        if menu === self.menu { self.menuOpen = false }
+        guard menu === self.menu else { return }
+        self.menuOpen = false
+        self.focusedModel = nil
     }
 
     // MARK: Refresh
 
-    @objc private func woke() { self.refresh(force: false) }
+    @objc private func woke() {
+        self.refresh(force: false)
+        self.refreshNewModels()
+        self.newModelsTimer?.fireDate = Date().addingTimeInterval(Self.newModelsInterval)
+    }
 
     @objc private func refreshNow() { self.refresh(force: false) }
 
@@ -136,7 +156,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard !self.demo,
               force || self.lastAttempt.map({ Date().timeIntervalSince($0) >= 15 }) ?? true else { return }
         self.lastAttempt = Date()
-        self.refreshNewModels()
         let visible = self.settings.visible
         if visible.contains(.antigravity) { self.refreshAntigravity() }
         let providers = Set(visible.compactMap(\.proxy))
@@ -149,12 +168,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.snapshot = snapshot
                 self.proxyError = nil
                 self.dashboard?.reload()
-                ResetReminders.shared.sync(snapshot)
+                AppNotifications.shared.syncResets(snapshot)
             } catch {
                 self?.proxyError = L10n.tr("Could not update quotas.")
             }
             self?.dataChanged()
         }
+    }
+
+    private func startModelPolling() {
+        guard self.newModelsClient != nil else { return }
+        let timer = Timer(timeInterval: Self.newModelsInterval, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.refreshNewModels() }
+        }
+        timer.tolerance = 1
+        RunLoop.main.add(timer, forMode: .common)
+        self.newModelsTimer = timer
+        self.refreshNewModels()
     }
 
     /// Runs separately from the Claude/Codex read so a slow Proxyhub or agy never delays those quotas.
@@ -195,24 +225,89 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard self.newModelsTask == nil, let client = self.newModelsClient else { return }
         self.newModelsTask = Task { [weak self] in
             defer { self?.newModelsTask = nil }
-            guard let models = try? await client.fetch(), !Task.isCancelled, let self else { return }
-            self.newModels = models
-            if self.newModelsMark == nil { self.newModelsMark = NewModels.mark(after: models, previous: nil) }
-            self.dataChanged()
+            let models = try? await client.fetch()
+            guard !Task.isCancelled, let self else { return }
+            if let models { self.applyModelFeed(models) }
+            self.sendPendingModelNotifications()
         }
     }
 
-    private var newModelsMark: Date? {
-        get { self.defaults.object(forKey: "newModelsSeenThrough") as? Date }
-        set { self.defaults.set(newValue, forKey: "newModelsSeenThrough") }
+    private func applyModelFeed(_ models: [NewModel]) {
+        if self.modelAnnouncements == nil {
+            let previousMark = self.defaults.object(forKey: Self.legacyModelMarkKey) as? Date
+            self.modelAnnouncements = ModelAnnouncements(baseline: models, previousSeenThrough: previousMark)
+            if previousMark == nil { self.updateLegacyModelMark(after: models) }
+            self.saveModelAnnouncements()
+            AppNotifications.shared.prepareModelAlerts()
+        } else if let added = self.modelAnnouncements?.observe(models), !added.isEmpty {
+            self.saveModelAnnouncements()
+        }
+        guard self.newModels != models else { return }
+        self.newModels = models
+        // The existing menu can show new rows while their notifications are still pending.
+        if self.menuOpen { self.rebuildMenu() }
+        self.updateStatusItem()
     }
 
-    private var unseenModels: [NewModel] { NewModels.unseen(self.newModels, after: self.newModelsMark) }
+    private func sendPendingModelNotifications() {
+        if self.modelAnnouncements?.discardExpiredNotices(now: Date()) == true { self.saveModelAnnouncements() }
+        guard self.modelNotificationsTask == nil, let pending = self.modelAnnouncements?.pendingModels,
+              !pending.isEmpty else { return }
+        self.modelNotificationsTask = Task { [weak self] in
+            defer { self?.modelNotificationsTask = nil }
+            await AppNotifications.shared.announceModels(
+                pending,
+                isPending: { self?.modelAnnouncements?.isPending($0, now: Date()) == true },
+                didQueue: { model in
+                    self?.modelAnnouncements?.finishNotification(model)
+                    self?.saveModelAnnouncements()
+                })
+        }
+    }
+
+    private func saveModelAnnouncements() {
+        guard let modelAnnouncements, let data = try? JSONEncoder().encode(modelAnnouncements) else { return }
+        self.defaults.set(data, forKey: Self.newModelsStateKey)
+    }
+
+    private var unseenModels: [NewModel] { self.modelAnnouncements?.unread ?? [] }
+
+    private func updateLegacyModelMark(after models: [NewModel]) {
+        let previous = self.defaults.object(forKey: Self.legacyModelMarkKey) as? Date
+        self.defaults.set(NewModels.seenThrough(models, previous: previous), forKey: Self.legacyModelMarkKey)
+    }
 
     private func markNewModelsSeen() {
-        guard !self.unseenModels.isEmpty else { return }
-        self.newModelsMark = NewModels.mark(after: self.newModels, previous: self.newModelsMark)
-        self.updateStatusItem()
+        let displayed = self.modelsInMenu
+        let read = self.unseenModels
+        if !read.isEmpty {
+            self.modelAnnouncements?.markRead(now: Date())
+            self.updateLegacyModelMark(after: self.newModels + read)
+            self.saveModelAnnouncements()
+            self.updateStatusItem()
+        }
+        AppNotifications.shared.removeDeliveredModelNotices(displayed) { [weak self] delivered in
+            for model in delivered { self?.modelAnnouncements?.finishNotification(model) }
+            self?.saveModelAnnouncements()
+        }
+    }
+
+    private func showMenu(focused: NewModel? = nil, reopeningForTab: Bool = false) {
+        if self.menuOpen { self.menu.cancelTrackingWithoutAnimation() }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let button = self.statusItem?.button else { return }
+            if self.menuOpen {
+                guard let focused else { return }
+                self.focusedModel = focused
+                self.rebuildMenu()
+                self.markNewModelsSeen()
+                return
+            }
+            self.focusedModel = focused
+            self.reopeningForTab = reopeningForTab
+            button.performClick(nil)
+            self.reopeningForTab = false
+        }
     }
 
     /// Fades the menu bar item in and out while a new model is unseen.
@@ -222,12 +317,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         self.blinkTimer = nil
         self.statusItem?.button?.alphaValue = 1
         guard blinking else { return }
-        self.blinkTimer = Timer.scheduledTimer(withTimeInterval: 0.6, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 0.6, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let button = self?.statusItem?.button else { return }
                 button.alphaValue = button.alphaValue < 1 ? 1 : 0.25
             }
         }
+        RunLoop.main.add(timer, forMode: .common)
+        self.blinkTimer = timer
     }
 
     private func dataChanged() {
@@ -288,12 +385,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             ?? "CodexBar Personal"
         button.toolTip? += stale ? " · \(L10n.tr("update pending"))" : ""
         let unseen = self.unseenModels
-        button.toolTip? += unseen.first.map { " · " + L10n.tr("New model: %@", $0.title) } ?? ""
+        button.toolTip? += unseen.first.map { " · " + L10n.tr("New model: %@ · %@", $0.title, $0.providerTitle) } ?? ""
         button.setAccessibilityLabel(button.toolTip)
         self.updateBlink(!unseen.isEmpty)
     }
 
     // MARK: Menu
+
+    private var modelsInMenu: [NewModel] {
+        self.modelAnnouncements?.menuModels(self.newModels, now: Date(), focused: self.focusedModel)
+            ?? self.focusedModel.map { [$0] } ?? []
+    }
 
     private func rebuildMenu() {
         self.menu.removeAllItems()
@@ -302,9 +404,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.menu.addItem(self.gridItem)
         }
         // Announced in the last day, or not yet seen: the menu that stops the blinking still shows why.
-        for model in self.newModels where model.seenAt > Date().addingTimeInterval(-86400)
-            || self.unseenModels.contains(model)
-        {
+        for model in self.modelsInMenu {
             self.heading(L10n.tr("New model: %@ · %@", model.title, model.providerTitle))
         }
         self.addContent()
@@ -323,8 +423,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         self.settings.lastTab = tab
         self.settings.save(to: self.defaults)
         self.updateStatusItem()
-        self.menu.cancelTrackingWithoutAnimation()
-        DispatchQueue.main.async { [weak self] in self?.statusItem?.button?.performClick(nil) }
+        self.showMenu(reopeningForTab: true)
     }
 
     private func addContent() {

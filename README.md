@@ -74,12 +74,24 @@ refused credential still shows its error and leaves the pools. An account the
 proxy has no reading for still gets its plan from the proxy.
 
 When Proxyhub's model watch finds a new model on the Codex, Claude or
-Antigravity list, the menu bar item blinks until you open the menu, which then
-lists it at the top for a day. The app reads `/taproot/api/v1/models/new` on
-every refresh, so a new model shows up within Proxyhub's 10-minute read plus the
-app's refresh interval; Antigravity models show up when the Antigravity CLI
-starts through Proxyhub's relay. Models announced before the app first read the
-list do not blink.
+Antigravity list, CodexBar Personal shows the model and provider in a macOS
+notification and plays the Glass sound once per model. Click the notification
+to open the menu and see that model. The menu bar item blinks until you open
+the menu, which lists recent models for a day and clears their delivered
+notifications. A pending notification can still arrive after you open the
+menu. It expires 24 hours after you read the model there. macOS notification
+permissions, sound settings and Focus still apply.
+
+The app checks `/taproot/api/v1/models/new` at launch, every 30 seconds and on
+wake. With Proxyhub's one-minute model watch and Antigravity catalog timer,
+the normal polling delay is up to 90 seconds plus network time after the
+model appears in the account's catalog. Older servers may poll less often. The first
+successful read records the models already listed without playing a sound or
+showing a banner. If macOS needs permission, the app asks on that read. The app
+remembers announced models, unread entries and pending notifications across
+restarts. If a read fails, it keeps those entries and tries again. Run the
+bundled executable with `--model-status` to verify feed access, banner and
+sound permissions, and the sound resource without posting a test notification.
 
 ## Languages
 

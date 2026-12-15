@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import PersonalCore
+import UserNotifications
 
 // Launch Services starts the signed native executable. The existing kit launcher supplies its
 // environment on a single re-exec, without a credential file, Keychain prompt or secret in argv.
@@ -18,6 +19,7 @@ let needsCredentials = launchEnvironment["CLIPROXY_MANAGEMENT_KEY"] == nil
 let hasAgentSession = launchEnvironment.keys.contains(where: isAgentSessionKey)
 if needsCredentials || (hasAgentSession && !CommandLine.arguments.contains("--probe")),
    !CommandLine.arguments.contains("--history"),
+   !CommandLine.arguments.contains("--model-status"),
    !CommandLine.arguments.contains("--antigravity"),
    !CommandLine.arguments.contains("--demo"),
    !CommandLine.arguments.contains("--credential-relaunch")
@@ -56,12 +58,28 @@ func client() throws -> ProxyClient {
     return try ProxyClient(base: base, key: ProcessInfo.processInfo.environment["CLIPROXY_MANAGEMENT_KEY"] ?? "")
 }
 
-if ["--probe", "--history", "--antigravity"].contains(where: CommandLine.arguments.contains) {
+if ["--probe", "--history", "--antigravity", "--model-status"].contains(where: CommandLine.arguments.contains) {
     // Diagnostics deliberately omit account names, auth indexes, credentials and response bodies.
     Task {
         do {
             let started = Date()
             var result: [String: Any] = [:]
+            if CommandLine.arguments.contains("--model-status") {
+                guard let base = proxyBaseURL(), Bundle.main.bundleIdentifier != nil else {
+                    throw PersonalError.invalidURL
+                }
+                let settings = await UNUserNotificationCenter.current().notificationSettings()
+                let models = try await NewModelsClient(base: base).fetch()
+                result["models"] = [
+                    "listed": models.count,
+                    "authorized": settings.authorizationStatus == .authorized,
+                    "needsPermission": settings.authorizationStatus == .notDetermined,
+                    "denied": settings.authorizationStatus == .denied,
+                    "alertsEnabled": settings.alertSetting == .enabled,
+                    "soundEnabled": settings.soundSetting == .enabled,
+                    "soundBundled": Bundle.main.url(forResource: "Glass", withExtension: "aiff") != nil,
+                ] as [String: Any]
+            }
             if CommandLine.arguments.contains("--probe") {
                 let snapshot = try await client().fetch()
                 result["accounts"] = snapshot.accounts.enumerated().map { index, account in
