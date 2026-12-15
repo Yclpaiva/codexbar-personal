@@ -373,14 +373,14 @@ struct PersonalCoreTests {
         try expect(alice.groups.map(\.name) == ["Gemini Models", "Argon"])
         try expect(alice.groups[0].windows.map(\.key) == ["gemini-weekly", "gemini-5h"])
         try expect(alice.groups[0].windows.map(\.label) == ["7d", "5h"])
-        try expect(abs((alice.usedPercent(minutes: 10080) ?? -1) - 81.8) < 0.0001)
+        let now = try require(ISO8601DateFormatter().date(from: "2026-12-10T14:00:00Z"))
+        try expect(abs((alice.usedPercent(minutes: 10080, now: now) ?? -1) - 81.8) < 0.0001)
         try expect(alice.groups[0].windows[0].resetsAt == ISO8601DateFormatter().date(from: "2026-12-13T02:13:53Z"))
         try expect(pool.accounts[1].groups.map(\.name) == ["Gemini Models", "Claude and GPT models"])
         try expect(pool.accounts[1].updatedAt > Date(timeIntervalSince1970: 1_796_910_000))
         try expect(pool.updatedAt == pool.accounts.map(\.updatedAt).min())
         // Bob's Gemini 5h window reset after it was read at 50%, so the headline no longer counts it.
-        let later = try require(ISO8601DateFormatter().date(from: "2026-12-10T14:00:00Z"))
-        try expect(pool.headline?.usedPercent(minutes: 300, now: later) == 0)
+        try expect(pool.headline?.usedPercent(minutes: 300, now: now) == 0)
         try expect(pool.headline?.usedPercent(minutes: 300, now: .distantPast) == 50)
         // Without a route the readings stay and the first account leads.
         let unrouted = try AntigravityProxyParser.pool(quota: quota, route: Data("not json".utf8))
@@ -411,7 +411,7 @@ struct PersonalCoreTests {
         try expectThrows { try AntigravityProxyClient(base: require(URL(string: "http://example.com:8317"))) }
     }
 
-    func `new models parse newest first and blink only after the first read`() async throws {
+    func `new models read the loopback feed without credentials`() async throws {
         let data = Data(
             #"""
             {"models":[
@@ -422,17 +422,9 @@ struct PersonalCoreTests {
         let models = try NewModels.parse(data)
         try expect(models.map(\.id) == ["gemini-c", "claude-b"])
         try expect(models[0].title == "gemini-c" && models[0].providerTitle == "Antigravity")
-        // No mark yet: nothing blinks, and the first read's mark covers what is already there.
-        try expect(NewModels.unseen(models, after: nil).isEmpty)
-        let mark = NewModels.mark(after: models, previous: nil)
-        try expect(mark == models[0].seenAt && NewModels.unseen(models, after: mark).isEmpty)
-        // An empty first read still sets a mark, so the next announcement blinks.
-        let empty = NewModels.mark(after: [], previous: nil)
-        try expect(NewModels.unseen(models, after: empty).count == 2)
-        try expect(NewModels.unseen(models, after: models[1].seenAt).map(\.id) == ["gemini-c"])
         try expectThrows { try NewModels.parse(Data("{}".utf8)) }
 
-        let transport = NewModelsTransport(body: data)
+        let transport = NewModelsTransport(replies: [HTTPReply(status: 200, data: data)])
         let read = try await NewModelsClient(base: require(URL(string: "http://127.0.0.1:8317")), transport: transport)
             .fetch()
         try expect(read == models)
@@ -440,6 +432,105 @@ struct PersonalCoreTests {
         try expect(requests.compactMap(\.url?.path) == ["/taproot/api/v1/models/new"])
         try expect(requests.allSatisfy { $0.value(forHTTPHeaderField: "Authorization") == nil })
         try expectThrows { try NewModelsClient(base: require(URL(string: "http://example.com:8317"))) }
+    }
+
+    func `new model alerts seed silently and deduplicate across restarts and equal timestamps`() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let old = NewModel(provider: "codex", id: "shared-id", name: "Old", seenAt: now)
+        let renamed = NewModel(provider: "codex", id: "shared-id", name: "Updated", seenAt: now)
+        let claude = NewModel(provider: "claude", id: "shared-id", name: "Claude", seenAt: now)
+        let antigravity = NewModel(provider: "antigravity", id: "other-id", name: "Gemini", seenAt: now)
+
+        var announcements = ModelAnnouncements(baseline: [old])
+        try expect(announcements.unread.isEmpty)
+        try expect(announcements.observe([renamed, claude, claude, antigravity]) == [claude, antigravity])
+        try expect(announcements.unread == [claude, antigravity])
+
+        let stored = try JSONEncoder().encode(announcements)
+        var restored = try JSONDecoder().decode(ModelAnnouncements.self, from: stored)
+        let afterOneDay = now.addingTimeInterval(86401)
+        try expect(restored.observe([]).isEmpty)
+        try expect(restored.menuModels([renamed], now: afterOneDay) == [claude, antigravity])
+        try expect(restored.observe([old, claude, antigravity]).isEmpty)
+        restored.markRead(now: now)
+        try expect(restored.unread.isEmpty && restored.menuModels([claude], now: afterOneDay).isEmpty)
+        try expect(restored.menuModels([claude], now: now) == [claude])
+        try expect(restored.observe([claude, antigravity]).isEmpty)
+
+        let migrated = ModelAnnouncements(baseline: [old, claude], previousSeenThrough: now.addingTimeInterval(-1))
+        try expect(migrated.unread == [old, claude])
+        try expect(migrated.pendingModels.isEmpty)
+    }
+
+    func `pending model notifications survive restart and expire a day after menu reading`() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let models = (1...40).map {
+            NewModel(provider: "codex", id: "model-\($0)", name: "", seenAt: now.addingTimeInterval(Double($0)))
+        }
+        var announcements = ModelAnnouncements(baseline: [])
+        try expect(announcements.observe(models).count == 40)
+        try expect(announcements.pendingModels.count == 40)
+
+        let queued = models[0]
+        let failed = models[1]
+        let readAt = now.addingTimeInterval(100)
+        let expiry = readAt.addingTimeInterval(86400)
+        announcements.finishNotification(queued)
+        try expect(announcements.unread.contains(queued) && !announcements.isPending(queued, now: readAt))
+        try expect(announcements.isPending(failed, now: expiry))
+        let stored = try JSONEncoder().encode(announcements)
+        var restored = try JSONDecoder().decode(ModelAnnouncements.self, from: stored)
+        try expect(!restored.isPending(queued, now: readAt) && restored.isPending(failed, now: readAt))
+        try expect(restored.observe(models).isEmpty && restored.pendingModels.count == 39)
+        try expect(restored.menuModels([], now: now).count == 40)
+
+        let rollbackMark = NewModels.seenThrough(restored.unread, previous: nil)
+        try expect(rollbackMark == models.last?.seenAt)
+        try expect(NewModels.seenThrough([], previous: rollbackMark) == rollbackMark)
+        try expect(NewModels.seenThrough([], previous: nil) == .distantPast)
+        restored.markRead(now: readAt)
+        let afterReading = try JSONEncoder().encode(restored)
+        restored = try JSONDecoder().decode(ModelAnnouncements.self, from: afterReading)
+        try expect(restored.pendingModels.count == 39 && restored.unread.isEmpty)
+        try expect(restored.isPending(failed, now: expiry.addingTimeInterval(-1)))
+        try expect(!restored.isPending(failed, now: expiry))
+        try expect(restored.menuModels(models, now: expiry, focused: failed) == [failed])
+        try expect(restored.discardExpiredNotices(now: expiry) && restored.pendingModels.isEmpty)
+        try expect(restored.observe(models).isEmpty)
+        var olderState = try require(JSONSerialization.jsonObject(with: stored) as? [String: Any])
+        olderState.removeValue(forKey: "notices")
+        olderState["pending"] = [failed.identity]
+        let decodedOlderState = try JSONDecoder().decode(
+            ModelAnnouncements.self, from: JSONSerialization.data(withJSONObject: olderState))
+        try expect(decodedOlderState.unread.count == 40 && decodedOlderState.pendingModels == [failed])
+    }
+
+    func `new model alerts recover after a failed read and an empty baseline`() async throws {
+        let body = Data(
+            #"{"models":[{"provider":"codex","id":"gpt-new","name":"GPT New","seenAt":"2026-12-14T21:00:00Z"}]}"#
+                .utf8)
+        let transport = NewModelsTransport(replies: [
+            HTTPReply(status: 200, data: Data(#"{"models":[]}"#.utf8)),
+            HTTPReply(status: 503, data: Data()),
+            HTTPReply(status: 200, data: Data("{}".utf8)),
+            HTTPReply(status: 200, data: body),
+            HTTPReply(status: 200, data: body),
+        ])
+        let client = try NewModelsClient(base: require(URL(string: "http://127.0.0.1:8317")), transport: transport)
+        var announcements = ModelAnnouncements(baseline: try await client.fetch())
+        do {
+            _ = try await client.fetch()
+            throw CheckFailure(description: "Expected 503")
+        } catch PersonalError.http(503) {}
+        do {
+            _ = try await client.fetch()
+            throw CheckFailure(description: "Expected invalid model feed")
+        } catch PersonalError.invalidResponse {}
+        try expect(announcements.unread.isEmpty)
+        let recovered = try await client.fetch()
+        try expect(announcements.observe(recovered).map(\.id) == ["gpt-new"])
+        let repeated = try await client.fetch()
+        try expect(announcements.observe(repeated).isEmpty && announcements.unread == recovered)
     }
 
     func `antigravity pool weights each account by its plan like claude and codex`() throws {
@@ -817,13 +908,14 @@ private actor FixtureTransport: HTTPTransport {
 
 private actor NewModelsTransport: HTTPTransport {
     var requests: [URLRequest] = []
-    let body: Data
+    var replies: [HTTPReply]
 
-    init(body: Data) { self.body = body }
+    init(replies: [HTTPReply]) { self.replies = replies }
 
     func response(to request: URLRequest) async throws -> HTTPReply {
         self.requests.append(request)
-        return HTTPReply(status: 200, data: self.body)
+        guard !self.replies.isEmpty else { throw PersonalError.invalidResponse }
+        return self.replies.removeFirst()
     }
 }
 
@@ -915,8 +1007,14 @@ struct PersonalCoreCheckRunner {
             print("PASS proxyhub readings keep an account whose own usage read is rate limited")
             try checks.`proxyhub windows match the usage reads and drop placeholders and dropped windows`()
             print("PASS proxyhub windows match the usage reads and drop placeholders and dropped windows")
-            try await checks.`new models parse newest first and blink only after the first read`()
-            print("PASS new models parse newest first and blink only after the first read")
+            try await checks.`new models read the loopback feed without credentials`()
+            print("PASS new models read the loopback feed without credentials")
+            try checks.`new model alerts seed silently and deduplicate across restarts and equal timestamps`()
+            print("PASS new model alerts seed silently and deduplicate across restarts and equal timestamps")
+            try checks.`pending model notifications survive restart and expire a day after menu reading`()
+            print("PASS pending model notifications survive restart and expire a day after menu reading")
+            try await checks.`new model alerts recover after a failed read and an empty baseline`()
+            print("PASS new model alerts recover after a failed read and an empty baseline")
             try checks.`antigravity converts remaining fractions and keeps model extras out of the headline`()
             print("PASS antigravity converts remaining fractions and keeps model extras out of the headline")
             try checks.`antigravity reads only the email from the agy keychain login`()
@@ -937,7 +1035,7 @@ struct PersonalCoreCheckRunner {
             print("PASS hidden proxy providers cost no account reads")
             try checks.`saved limit resets count only usable grants and credits soonest first`()
             print("PASS saved limit resets count only usable grants and credits soonest first")
-            print("22 behavior checks passed")
+            print("25 behavior checks passed")
         } catch {
             print("FAIL: \(error)")
             exit(1)

@@ -9,6 +9,8 @@ app="$task_root/.build/app/CodexBar Personal.app"
 if [[ -d "$app" ]]; then rm -rf "$app"; fi
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$build_root/CodexBarPersonal" "$app/Contents/MacOS/CodexBarPersonal"
+# UserNotifications looks for named sounds in the app bundle.
+cp /System/Library/Sounds/Glass.aiff "$app/Contents/Resources/Glass.aiff"
 for resources in "$build_root"/*.bundle; do
   [[ -d "$resources" ]] || continue
   ditto "$resources" "$app/Contents/Resources/$(basename "$resources")"
